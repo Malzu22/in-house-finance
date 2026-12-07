@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>In-House Finance</title>
+  <meta name="description" content="Buy here pay here loan servicing for car dealerships: deals, payments, collections, reminders and reports.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%231f5f4a'/><text x='16' y='22' font-size='16' text-anchor='middle' fill='white' font-family='Arial' font-weight='bold'>$</text></svg>">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="logo">$</span><div><strong>In-House Finance</strong><small id="dealer-name"></small></div></div>
+    <nav class="nav">
+      <a href="#/dashboard" data-route="dashboard">Dashboard</a>
+      <a href="#/accounts" data-route="accounts">Accounts</a>
+      <a href="#/collections" data-route="collections">Collections <span class="count" hidden></span></a>
+      <a href="#/reminders" data-route="reminders">Reminders <span class="count" hidden></span></a>
+      <a href="#/insurance" data-route="insurance">Insurance</a>
+      <div class="nav-sep">Sales</div>
+      <a href="#/new-deal" data-route="new-deal">Desk a deal</a>
+      <a href="#/import" data-route="import">Upload contract</a>
+      <a href="#/customers" data-route="customers">Customers</a>
+      <a href="#/inventory" data-route="inventory">Inventory</a>
+      <div class="nav-sep">Office</div>
+      <a href="#/reports" data-route="reports">Reports</a>
+      <a href="#/settings" data-route="settings">Settings</a>
+    </nav>
+  </aside>
+  <div class="app">
+    <header class="topbar">
+      <button class="icon-btn menu-toggle" id="menu-toggle" aria-label="Menu">☰</button>
+      <div class="search">
+        <input id="global-search" type="search" placeholder="Search customer, account #, VIN, phone…" autocomplete="off">
+        <div id="search-results" class="search-results" hidden></div>
+      </div>
+      <a class="btn primary sm hide-sm" href="#/new-deal">+ New deal</a>
+    </header>
+    <main id="main" tabindex="-1"></main>
+  </div>
+  <div id="print-area"></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
