@@ -222,6 +222,8 @@ const FIELDS = `{
   "cashPrice": 0, "docFee": 0, "salesTax": 0, "titleFees": 0, "serviceContract": 0, "gap": 0, "otherFees": 0,
   "tradeAllowance": 0, "tradePayoff": 0, "cashDown": 0,
   "deferredDown": [{"date": "YYYY-MM-DD", "amount": 0}],
+  "charges": [{"label": "exact wording of the line", "amount": 0, "kind": "cashPrice|salesTax|docFee|govFees|inventoryTax|serviceContract|gap|other", "page": 0}],
+  "credits": [{"label": "", "amount": 0, "kind": "cashDown|tradeAllowance|rebate|other", "page": 0}],
   "interestMethod": "simple|fixed",
   "lateCharge": "the late charge terms as written",
   "seller": "dealer name on the contract",
@@ -252,6 +254,8 @@ Extract the fields below. Rules:
 - "payment" is the regular installment amount; "finalPayment" is the last one if the schedule shows a different amount; "term" is the number of payments.
 - Read the Truth-in-Lending box: ANNUAL PERCENTAGE RATE, FINANCE CHARGE, Amount Financed, Total of Payments, Total Sale Price.
 - From the itemization of amount financed: cash price, documentary fee, sales tax, title/license/registration fees, service contract, GAP, other charges, trade-in allowance and payoff, cash down payment, and any deferred (pickup) down payments with their dates.
+- In "charges", list EVERY charge line of the itemization of amount financed / purchase agreement / buyer's order, one entry per line, however small — license, registration, title, plate transfer, inspection, emissions, state or county fees, dealer inventory tax, doc fee, sales tax, service contract, GAP, accessories, negative equity, anything else. kind "govFees" = any title, license, registration, plate, inspection or other state/county fee; "inventoryTax" = dealer's vehicle inventory tax. In "credits", list each cash down payment, trade-in allowance, rebate or other credit. Don't count the same line twice when a form repeats it.
+- Before answering, add up all charges + trade payoff − all credits − deferred down payments and compare with the Amount Financed. If they don't match, look again for lines you missed or double-counted, and fix the lists. If they still don't match, say so in "notes".
 - interestMethod: "simple" if it says simple interest / interest computed on the daily unpaid balance; "fixed" if it is a precomputed (add-on / Rule of 78 / precomputed) contract; null if unclear.
 - Do not include Social Security numbers anywhere in the reply.
 - Put anything uncertain or inconsistent in "notes", and set "confidence".
@@ -261,5 +265,65 @@ ${FIELDS}
 ${text.trim() ? `\nPDF text layer:\n"""\n${text.slice(0, 60000)}\n"""` : ''}`;
   const data = await askClaudeJSON(prompt, images.length ? { images } : {});
   if (!data || typeof data !== 'object') throw new Error('Claude\'s answer could not be read — try again.');
+  applyLines(data);
+  // Second look: if the lines still don't add up to the amount financed, ask Claude to find the difference
+  const gap = itemizationGap(data);
+  if (gap !== null && Math.abs(gap) >= 0.01 && Math.abs(gap) < 5000) {
+    onStatus('Double-checking the itemization…');
+    try {
+      const fix = await askClaudeJSON(`You are re-checking the itemization of a vehicle retail installment contract / deal packet. The amount financed shown is ${money2(data.amountFinanced)}. These charge lines were found:
+${(data.charges || []).map(c => `- ${c.label}: ${money2(c.amount)} (${c.kind})`).join('\n') || '(none)'}
+Trade payoff: ${money2(data.tradePayoff || 0)}. Credits:
+${(data.credits || []).map(c => `- ${c.label}: ${money2(c.amount)} (${c.kind})`).join('\n') || '(none)'}
+Deferred down payments: ${money2((data.deferredDown || []).reduce((a, x) => a + (+x.amount || 0), 0))}.
+Charges + trade payoff − credits − deferred down = ${money2(+data.amountFinanced - gap)}, which is ${money2(Math.abs(gap))} ${gap > 0 ? 'LESS' : 'MORE'} than the amount financed.
+Look at the pages again${images.length ? ' (images attached)' : ''} and find the line(s) that explain the ${money2(Math.abs(gap))} difference: a missed fee (inspection, plate, state or county fee, inventory tax, etc.), a line counted twice, or a misread amount.
+Reply with only JSON: {"add": [{"label": "", "amount": 0, "kind": "govFees|inventoryTax|docFee|salesTax|serviceContract|gap|other", "page": 0}], "remove": ["exact label of a line that should not be counted"], "fixAmount": [{"label": "", "amount": 0}], "explanation": ""}. Use empty lists if you can't find it; never invent a line to force the total.
+${text.trim() ? `\nPDF text layer:\n"""\n${text.slice(0, 60000)}\n"""` : ''}`, images.length ? { images } : {});
+      if (fix && typeof fix === 'object') {
+        const before = JSON.stringify(data.charges);
+        data.charges = (data.charges || []).filter(c => !(fix.remove || []).includes(c.label));
+        (fix.fixAmount || []).forEach(fa => { const c = data.charges.find(x => x.label === fa.label); if (c && isFinite(+fa.amount)) c.amount = +fa.amount; });
+        (fix.add || []).forEach(a => { if (a && a.label && isFinite(+a.amount) && +a.amount) data.charges.push({ ...a, amount: +a.amount, secondLook: true }); });
+        if (JSON.stringify(data.charges) !== before) {
+          applyLines(data);
+          (data.notes = Array.isArray(data.notes) ? data.notes : []).push('Second look: ' + (fix.explanation || 'adjusted the itemization lines') + ((fix.add || []).length ? ' (added: ' + fix.add.map(a => `${a.label} ${money2(a.amount)}`).join(', ') + ')' : ''));
+        }
+      }
+    } catch (e) { console.warn('second look failed', e); }
+  }
   return { data, text };
+}
+
+const money2 = (n) => '$' + (+n || 0).toFixed(2);
+// Totals per box, worked out from the individual lines Claude listed
+function applyLines(d) {
+  const ch = Array.isArray(d.charges) ? d.charges.filter(c => c && isFinite(+c.amount) && +c.amount) : [];
+  const cr = Array.isArray(d.credits) ? d.credits.filter(c => c && isFinite(+c.amount) && +c.amount) : [];
+  if (!ch.length) return;
+  d.charges = ch.map(c => ({ ...c, amount: +c.amount }));
+  d.credits = cr.map(c => ({ ...c, amount: +c.amount }));
+  const sum = (list, kinds) => Math.round(list.filter(c => kinds.includes(c.kind)).reduce((a, c) => a + c.amount, 0) * 100) / 100;
+  const price = sum(d.charges, ['cashPrice']);
+  if (price) d.cashPrice = price;
+  d.salesTax = sum(d.charges, ['salesTax']);
+  d.docFee = sum(d.charges, ['docFee']);
+  d.titleFees = sum(d.charges, ['govFees']);
+  d.serviceContract = sum(d.charges, ['serviceContract']);
+  d.gap = sum(d.charges, ['gap']);
+  d.otherFees = sum(d.charges, ['inventoryTax', 'other']);
+  if (d.credits.length) {
+    d.cashDown = sum(d.credits, ['cashDown']);
+    d.tradeAllowance = sum(d.credits, ['tradeAllowance']);
+    const rebates = sum(d.credits, ['rebate', 'other']);
+    if (rebates) d.otherFees = Math.round((d.otherFees - rebates) * 100) / 100;
+  }
+}
+// Amount financed minus what the lines add up to (null when it can't be checked)
+export function itemizationGap(d) {
+  if (!isFinite(+d.amountFinanced) || !+d.amountFinanced || !(+d.cashPrice)) return null;
+  const n = (k) => +d[k] || 0;
+  const dd = (Array.isArray(d.deferredDown) ? d.deferredDown : []).reduce((a, x) => a + (+x.amount || 0), 0);
+  const total = n('cashPrice') + n('docFee') + n('salesTax') + n('titleFees') + n('serviceContract') + n('gap') + n('otherFees') - n('tradeAllowance') + n('tradePayoff') - n('cashDown') - dd;
+  return Math.round((n('amountFinanced') - total) * 100) / 100;
 }

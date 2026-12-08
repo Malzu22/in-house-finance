@@ -298,7 +298,7 @@ function contractChecks(f, deferred) {
   if (num(f.cashPrice) && num(f.amountFinanced) !== null) {
     const dd = deferred.reduce((a, x) => a + (+x.amount || 0), 0);
     const exp = r2(v('cashPrice') + v('docFee') + v('salesTax') + v('titleFees') + v('serviceContract') + v('gap') + v('otherFees') - v('tradeAllowance') + v('tradePayoff') - v('cashDown') - dd);
-    out.push(close(exp, v('amountFinanced'), 1) ? ['ok', `Itemization adds up to the amount financed (${money(exp)})`] : ['warn', `Itemization adds up to ${money(exp)} but the contract says ${money(v('amountFinanced'))} financed — check the fees and down payment`]);
+    out.push(close(exp, v('amountFinanced'), 1) ? ['ok', `Itemization adds up to the amount financed (${money(exp)})`] : ['warn', `Itemization adds up to ${money(exp)} but the contract says ${money(v('amountFinanced'))} financed — ${money(Math.abs(v('amountFinanced') - exp))} ${v('amountFinanced') > exp ? 'is missing: look for a fee line not entered above' : 'too much: a line may be counted twice'}`]);
   }
   if (num(f.amountFinanced) && num(f.apr) !== null && num(f.term) && num(f.payment)) {
     // A fixed payment with a smaller (or larger) last payment is normal — check the schedule it makes
@@ -420,6 +420,10 @@ function renderReview(res, data, { file, docId, text, source, err }) {
       ${field('Title, license & registration', 'titleFees', num(data.titleFees) ?? '', { type: 'number' })}${field('Service contract', 'serviceContract', num(data.serviceContract) ?? '', { type: 'number' })}${field('GAP', 'gap', num(data.gap) ?? '', { type: 'number' })}
       ${field('Other charges', 'otherFees', num(data.otherFees) ?? '', { type: 'number' })}${field('Trade allowance', 'tradeAllowance', num(data.tradeAllowance) ?? '', { type: 'number' })}${field('Trade payoff', 'tradePayoff', num(data.tradePayoff) ?? '', { type: 'number' })}
       ${field('Cash down', 'cashDown', num(data.cashDown) ?? '', { type: 'number' })}
+      ${Array.isArray(data.charges) && data.charges.length ? `<details class="span-all lines"><summary>Every line Claude found on the itemization (${data.charges.length})</summary><table class="tbl"><tbody>
+        ${data.charges.map(c => `<tr><td>${esc(c.label || '')}${c.secondLook ? ' ' + badge('found on second look', 'warn') : ''}</td><td class="muted small">${esc({ cashPrice: 'Cash price', salesTax: 'Sales tax', docFee: 'Doc fee', govFees: 'Title, license & registration', inventoryTax: 'Other charges', serviceContract: 'Service contract', gap: 'GAP', other: 'Other charges' }[c.kind] || 'Other charges')}${c.page ? ' · page ' + esc(c.page) : ''}</td><td class="num">${money(c.amount)}</td></tr>`).join('')}
+        ${(data.credits || []).map(c => `<tr><td>${esc(c.label || '')}</td><td class="muted small">Credit${c.page ? ' · page ' + esc(c.page) : ''}</td><td class="num">−${money(c.amount)}</td></tr>`).join('')}
+      </tbody></table></details>` : ''}
       <div class="span-all muted small">${deferred.length ? 'Pickup (deferred down) payments: ' + deferred.map(x => `${money(x.amount)} due ${x.date ? fmtDate(x.date) : '—'}`).join(' · ') : ''}${data.lateCharge ? `${deferred.length ? '<br>' : ''}Late charge on the contract: ${esc(data.lateCharge)}` : ''}</div>
     </form>
     ${text ? `<details class="mt"><summary>Text found in the PDF</summary><pre class="raw">${esc(text.slice(0, 8000))}</pre></details>` : ''}
