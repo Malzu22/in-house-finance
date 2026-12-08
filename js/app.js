@@ -1,4 +1,5 @@
-import { db, save, getCustomer, getVehicle, getDeal, uid, nextNumber, putDoc, getDoc, deleteDoc } from './store.js';
+import { db, save, getCustomer, getVehicle, getDeal, uid, nextNumber, putDoc, getDoc, deleteDoc, audit, currentUser, hashPin } from './store.js';
+import { editTermsModal, deferModal, dueDateModal, repoModal, chargeOffModal, pickupPayModal, printPaidInFull, printCoupons, printBillOfSale } from './servicing.js';
 import { serviceAccount, todayISO, addDays, daysBetween, fmtMoney, fmtDate, BUCKETS, FREQUENCIES, scheduledBetween, r2 } from './finance.js';
 import { esc, $, $$, modal, closeModal, toast, field, formData, printHTML, statusBadge, bucketBadge, badge } from './ui.js';
 import { buildQueue, autoSend, vehicleName, smsLink, fillTemplate } from './reminders.js';
@@ -24,7 +25,7 @@ export function invalidate() { cache.clear(); }
 function syncStatuses() {
   let changed = false;
   for (const d of db().deals) {
-    if (d.status === 'active') {
+    if (['active', 'repo', 'chargeoff'].includes(d.status)) {
       const s = acct(d);
       if (s.paidOffDate) { d.status = 'paid'; d.paidOffDate = s.paidOffDate; changed = true; }
     }
@@ -193,13 +194,20 @@ function viewAccount(el, id, params) {
   el.innerHTML = `
     <a class="back" href="#/accounts">← Accounts</a>
     ${pageHead(`${custName(c)}`, `Account #${d.number} · ${esc(vehicleName(v))} · ${esc(v.vin || '')} &nbsp; ${d.status === 'active' ? bucketBadge(s.bucket) : statusBadge(d.status)}`,
-      `${d.status === 'active' ? `<button class="btn primary" id="pay">Take payment</button>` : ''}
+      `${d.status !== 'paid' ? `<button class="btn primary" id="pay">${d.status === 'active' ? 'Take payment' : 'Post recovery payment'}</button>` : ''}
        <button class="btn" id="note">Log contact</button>
        <div class="menu"><button class="btn" id="more">More ▾</button><div class="menu-list" hidden>
          <button data-a="payoff">Payoff quote</button><button data-a="statement">Print statement</button>
          <button data-a="promise">Promise to pay</button><button data-a="adjust">Fee / adjustment</button>
          <button data-a="text">Text customer</button><button data-a="insurance">Insurance & GPS</button>
-         <button data-a="status">Change status</button><button data-a="til">Print TIL & schedule</button>
+         ${d.status === 'active' ? '<button data-a="defer">Defer payments (extension)</button><button data-a="duedate">Change due date</button>' : ''}
+         ${d.status !== 'paid' ? `<button data-a="repo">${d.status === 'repo' ? 'Repossession & sale' : 'Record repossession'}</button>` : ''}
+         ${['active', 'repo', 'bankruptcy'].includes(d.status) ? '<button data-a="chargeoff">Charge off</button>' : ''}
+         <button data-a="status">Change status</button><button data-a="edit">Correct contract terms</button>
+         <div class="menu-sep"></div>
+         <button data-a="til">Print TIL & schedule</button><button data-a="coupons">Print payment coupons</button><button data-a="bos">Print bill of sale</button>
+         ${d.status === 'paid' ? '<button data-a="pif">Print paid-in-full / lien release</button>' : ''}
+         <div class="menu-sep"></div>
          <button data-a="delete" class="danger">Delete account</button>
        </div></div>`)}
     <div class="kpis">
@@ -212,6 +220,8 @@ function viewAccount(el, id, params) {
       ${openPromise ? `<div class="alert ${openPromise.date < todayISO() ? 'bad' : 'info'}">Promise to pay ${money(openPromise.amount)} on ${fmtDate(openPromise.date)}${openPromise.date < todayISO() ? ' — broken' : ''}</div>` : ''}
       ${d.followUp ? `<div class="alert info">Follow up ${fmtDate(d.followUp)}</div>` : ''}
       ${d.status === 'active' && (!ins.expires || insDays < 0) ? `<div class="alert bad">${ins.expires ? 'Insurance lapsed ' + fmtDate(ins.expires) : 'No insurance on file'}</div>` : insDays !== null && insDays <= settings.insuranceWarnDays && d.status === 'active' ? `<div class="alert warn">Insurance expires ${fmtDate(ins.expires)}</div>` : ''}
+      ${d.status === 'repo' ? `<div class="alert bad">Repossessed ${fmtDate(d.repo?.date)}${d.repo?.noticeSent ? ' · notice sent ' + fmtDate(d.repo.noticeSent) : ' · notice of sale not sent yet'}${d.repo?.saleDate ? ' · sale ' + fmtDate(d.repo.saleDate) : ''}</div>` : ''}
+      ${d.status === 'chargeoff' && d.chargeOff ? `<div class="alert bad">Charged off ${money(d.chargeOff.amount)} on ${fmtDate(d.chargeOff.date)} — ${esc(d.chargeOff.reason)}</div>` : ''}
       ${(d.deferred || []).filter(x => !x.paidDate).map(x => `<div class="alert ${x.date < todayISO() ? 'bad' : 'info'}">Pickup payment ${money(x.amount)} due ${fmtDate(x.date)}</div>`).join('')}
     </div>
     <div class="grid-side">
@@ -312,7 +322,7 @@ function viewAccount(el, id, params) {
     if (t.dataset.deladj) { d.adjustments = d.adjustments.filter(a => a.id !== t.dataset.deladj); save(); render(); }
     if (t.dataset.kept) { const p = d.promises.find(x => x.id === t.dataset.kept); p.kept = true; save(); render(); }
     if (t.dataset.delprom) { d.promises = d.promises.filter(x => x.id !== t.dataset.delprom); save(); render(); }
-    if (t.dataset.pickpay) { const x = d.deferred.find(y => y.id === t.dataset.pickpay); x.paidDate = todayISO(); x.receipt = nextNumber('receipt'); save(); render(); }
+    if (t.dataset.pickpay) { const x = d.deferred.find(y => y.id === t.dataset.pickpay); pickupPayModal(d, x); }
     if (t.dataset.pickdel) { d.deferred = d.deferred.filter(y => y.id !== t.dataset.pickdel); save(); render(); }
   });
 
@@ -328,7 +338,9 @@ function viewAccount(el, id, params) {
       payoff: () => payoffModal(d), statement: () => printStatement(d), promise: () => promiseModal(d, s), adjust: () => adjustModal(d),
       insurance: () => insuranceModal(d), status: () => statusModal(d), til: () => printTIL(d),
       text: () => { const msg = fillTemplate(s.daysLate ? settings.templates.late : settings.templates.upcoming, { first: c.firstName, dealer: settings.dealerName, phone: settings.dealerPhone, amount: money(s.daysLate ? s.pastDue + s.feesOwed : s.nextAmount), due: fmtDate(s.nextDue), days: s.daysLate, pastdue: money(s.pastDue + s.feesOwed), vehicle: vehicleName(v) }); location.href = smsLink(c.phone, msg); },
-      delete: () => { if (confirm('Delete this account and its payment history? This cannot be undone.')) { db().deals = db().deals.filter(x => x.id !== d.id); if (v.id) v.status = 'available'; save(); go('accounts'); } },
+      defer: () => deferModal(d), duedate: () => dueDateModal(d), repo: () => repoModal(d), chargeoff: () => chargeOffModal(d), edit: () => editTermsModal(d),
+      coupons: () => printCoupons(d), bos: () => printBillOfSale(d), pif: () => printPaidInFull(d),
+      delete: () => { if (confirm('Delete this account and its payment history? This cannot be undone.')) { audit('delete account', `#${d.number} ${custName(c)}`, d.id); db().deals = db().deals.filter(x => x.id !== d.id); if (v.id) v.status = 'available'; save(); go('accounts'); } },
     })[a]?.();
   });
 }
@@ -368,7 +380,9 @@ export function paymentModal(d) {
       $('#ok', m).onclick = () => {
         const f = formData($('#f', m));
         if (!(f.amount > 0)) return toast('Enter an amount');
-        const p = { id: uid('p'), date: f.date || todayISO(), amount: r2(f.amount), method: f.method, ref: f.ref, receipt: nextNumber('receipt'), postedAt: new Date().toISOString() };
+        if (f.amount > s.payoff + 0.01 && !confirm(`${money(f.amount)} is more than the payoff of ${money(s.payoff)}. The extra ${money(f.amount - s.payoff)} would be owed back to the customer. Post it anyway?`)) return;
+        const p = { id: uid('p'), date: f.date || todayISO(), amount: r2(f.amount), method: f.method, ref: f.ref, receipt: nextNumber('receipt'), postedAt: new Date().toISOString(), by: currentUser() };
+        audit('payment', `${money(p.amount)} ${p.method} receipt #${p.receipt}`, d.id);
         (d.payments = d.payments || []).push(p);
         // Keep promises honest: a payment on/before promise date marks it kept
         (d.promises || []).forEach(pr => { if (!pr.kept && p.date <= pr.date && p.amount >= pr.amount - 0.01) pr.kept = true; });
@@ -389,6 +403,7 @@ function reverseModal(d, pid) {
     onMount: m => $('#ok', m).onclick = () => {
       const f = formData($('#f', m));
       p.reversed = true; p.reverseReason = f.reason; p.reversedAt = new Date().toISOString();
+      audit('reverse payment', `#${p.receipt} ${money(p.amount)} — ${f.reason}`, d.id);
       if (f.nsf && settings.nsfFee) (d.adjustments = d.adjustments || []).push({ id: uid('a'), date: todayISO(), type: 'nsf', amount: settings.nsfFee, note: `Receipt #${p.receipt}` });
       (d.notes = d.notes || []).push({ id: uid('n'), date: new Date().toISOString(), type: 'note', text: `Payment #${p.receipt} of ${money(p.amount)} reversed: ${f.reason}` });
       save(); closeModal(); render();
@@ -480,6 +495,7 @@ function statusModal(d) {
     onMount: m => $('#ok', m).onclick = () => {
       const f = formData($('#f', m));
       const v = getVehicle(d.vehicleId);
+      audit('status', `${d.status} → ${f.status}${f.note ? ' — ' + f.note : ''}`, d.id);
       d.status = f.status; d.statusDate = f.date;
       if (v) v.status = f.status === 'repo' ? 'repo' : f.status === 'active' || f.status === 'paid' ? 'sold' : v.status;
       (d.notes = d.notes || []).push({ id: uid('n'), date: new Date().toISOString(), type: 'note', text: `Status changed to ${f.status}${f.note ? ' — ' + f.note : ''}` });
@@ -507,7 +523,7 @@ function payoffModal(d) {
 }
 
 // ---------------- Printables ----------------
-function letterhead() {
+export function letterhead() {
   const st = db().settings;
   return `<div class="ph"><div><h2>${esc(st.dealerName)}</h2><div>${esc(st.dealerAddress)}</div><div>${esc([st.dealerPhone, st.dealerEmail].filter(Boolean).join(' · '))}</div></div></div>`;
 }
@@ -515,12 +531,13 @@ export function printReceipt(d, p) {
   const c = getCustomer(d.customerId) || {}, v = getVehicle(d.vehicleId) || {};
   const sNow = acct(d, p.date); invalidate();
   const a = sNow.allocations[p.id] || {};
+  const by = p.by || currentUser();
   printHTML(`<div class="receipt">${letterhead()}<h3>Payment receipt #${p.receipt}</h3>
     <dl class="dl"><dt>Date</dt><dd>${fmtDate(p.date)}</dd><dt>Customer</dt><dd>${esc(custName(c))}</dd><dt>Account #</dt><dd>${d.number}</dd><dt>Vehicle</dt><dd>${esc(vehicleName(v))}<br>${esc(v.vin || '')}</dd>
     <dt>Method</dt><dd>${esc(p.method)}${p.ref ? ' · ' + esc(p.ref) : ''}</dd><dt><strong>Amount paid</strong></dt><dd><strong>${money(p.amount)}</strong></dd>
-    <dt>Applied to fees</dt><dd>${money(a.fees)}</dd><dt>Applied to interest</dt><dd>${money(a.interest)}</dd><dt>Applied to principal</dt><dd>${money(a.principal)}</dd>
+    ${p.pickup ? `<dt>Applied to</dt><dd>Deferred down payment (pickup)</dd>` : `<dt>Applied to fees</dt><dd>${money(a.fees)}</dd><dt>Applied to interest</dt><dd>${money(a.interest)}</dd><dt>Applied to principal</dt><dd>${money(a.principal)}</dd>`}
     <dt>Principal balance</dt><dd>${money(a.balanceAfter)}</dd><dt>Next payment due</dt><dd>${sNow.nextDue ? fmtDate(sNow.nextDue) + ' · ' + money(sNow.nextAmount) : '—'}</dd></dl>
-    <p class="sig">Received by ____________________</p><p class="small">Thank you for your payment.</p></div>`);
+    <p class="sig">Received by ${by ? esc(by) : '____________________'}</p><p class="small">Thank you for your payment.</p></div>`);
 }
 function printStatement(d) {
   const c = getCustomer(d.customerId) || {}, v = getVehicle(d.vehicleId) || {};
@@ -580,6 +597,46 @@ document.addEventListener('click', (e) => {
 $('#menu-toggle').addEventListener('click', () => document.body.classList.toggle('nav-open'));
 window.addEventListener('hashchange', render);
 globalSearch();
+
+// ---------- PIN lock & who's working ----------
+function staffList() { return String(db().settings.staff || '').split(',').map(x => x.trim()).filter(Boolean); }
+function isUnlocked() { try { return sessionStorage.getItem('ihf.unlocked') === '1'; } catch { return true; } }
+export function lockScreen() {
+  const st = db().settings;
+  const staff = staffList();
+  if (!st.pinHash && !staff.length) return false;
+  if (!st.pinHash && currentUser()) return false;
+  if (st.pinHash && isUnlocked() && (!staff.length || currentUser())) return false;
+  const wrap = document.createElement('div');
+  wrap.className = 'lock';
+  wrap.innerHTML = `<form class="lock-box"><div class="logo">$</div><h2>${esc(st.dealerName)}</h2>
+    ${staff.length ? `<div class="field"><label>Who's working?</label><select name="user">${staff.map(n => `<option ${n === currentUser() ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></div>` : ''}
+    ${st.pinHash ? `<div class="field"><label>PIN</label><input name="pin" type="password" inputmode="numeric" autocomplete="off" autofocus></div>` : ''}
+    <button class="btn primary block">Open</button><p class="muted small center" id="lockmsg"></p></form>`;
+  document.body.appendChild(wrap);
+  wrap.querySelector('form').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = formData(e.target);
+    if (st.pinHash && (await hashPin(f.pin || '')) !== st.pinHash) { $('#lockmsg', wrap).textContent = 'Wrong PIN'; return; }
+    try { sessionStorage.setItem('ihf.unlocked', '1'); if (f.user) sessionStorage.setItem('ihf.user', f.user); } catch { /* ignore */ }
+    audit('sign in', f.user || ''); save();
+    wrap.remove(); render();
+  };
+  setTimeout(() => (wrap.querySelector('input,select'))?.focus(), 50);
+  return true;
+}
+export function lockNow() { try { sessionStorage.removeItem('ihf.unlocked'); sessionStorage.removeItem('ihf.user'); } catch { /* ignore */ } lockScreen(); }
+let idleTimer;
+function resetIdle() {
+  clearTimeout(idleTimer);
+  const mins = +db().settings.lockMinutes || 0;
+  if (db().settings.pinHash && mins > 0) idleTimer = setTimeout(lockNow, mins * 60000);
+}
+['click', 'keydown', 'mousemove', 'touchstart'].forEach(ev => document.addEventListener(ev, resetIdle, { passive: true }));
+$('#lock-btn')?.addEventListener('click', lockNow);
+
 render();
+lockScreen();
+resetIdle();
 autoSend().then(n => { if (n) { toast(`${n} reminders sent automatically`); render(); } });
 setInterval(() => autoSend().then(n => n && render()), 60 * 60 * 1000);

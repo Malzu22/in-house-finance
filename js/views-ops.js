@@ -1,7 +1,7 @@
-import { db, save, getCustomer, getVehicle, replaceAll, resetAll, allDocs, putDoc, DEFAULT_SETTINGS } from './store.js';
+import { db, save, getCustomer, getVehicle, replaceAll, resetAll, allDocs, putDoc, DEFAULT_SETTINGS, audit, hashPin } from './store.js';
 import { todayISO, addDays, daysBetween, fmtMoney as money, fmtDate, BUCKETS, scheduledBetween, r2, FREQUENCIES } from './finance.js';
-import { esc, $, $$, field, formData, toast, downloadFile, toCSV, bucketBadge, badge } from './ui.js';
-import { go, render, pageHead, empty, custName, acct, kpi, paymentModal, noteModal, promiseModal } from './app.js';
+import { esc, $, $$, field, formData, toast, downloadFile, toCSV, bucketBadge, badge, printHTML } from './ui.js';
+import { go, render, pageHead, empty, custName, acct, kpi, paymentModal, noteModal, promiseModal, letterhead } from './app.js';
 import { buildQueue, smsLink, mailLink, logSent, sendWebhook, vehicleName, fillTemplate } from './reminders.js';
 
 // ---------------- Collections ----------------
@@ -133,10 +133,10 @@ export function viewInsurance(el) {
 // ---------------- Reports ----------------
 export function viewReports(el, _id, params) {
   const r = params.r || 'portfolio';
-  const tabs = [['portfolio', 'Portfolio'], ['aging', 'Aging'], ['payments', 'Payments received'], ['forecast', 'Cash forecast'], ['inventory', 'Inventory'], ['deals', 'Deal log']];
+  const tabs = [['portfolio', 'Portfolio'], ['aging', 'Aging'], ['payments', 'Payments & daily close'], ['forecast', 'Cash forecast'], ['inventory', 'Inventory'], ['deals', 'Deal log'], ['losses', 'Repos & charge-offs'], ['credit', 'Credit reporting'], ['audit', 'Audit log']];
   el.innerHTML = `${pageHead('Reports')}<div class="tabs">${tabs.map(([k, l]) => `<a href="#/reports?r=${k}" class="${k === r ? 'on' : ''}">${l}</a>`).join('')}</div><div id="rep"></div>`;
   const rep = $('#rep', el);
-  ({ portfolio: repPortfolio, aging: repAging, payments: repPayments, forecast: repForecast, inventory: repInventory, deals: repDeals })[r]?.(rep, params);
+  ({ portfolio: repPortfolio, aging: repAging, payments: repPayments, forecast: repForecast, inventory: repInventory, deals: repDeals, losses: repLosses, credit: repCredit, audit: repAudit })[r]?.(rep, params);
 }
 function exportBtn(name) { return `<button class="btn sm" id="csv">Export CSV</button>`; }
 function bindCSV(el, name, rows) { $('#csv', el)?.addEventListener('click', () => downloadFile(`${name}-${todayISO()}.csv`, toCSV(rows), 'text/csv')); }
@@ -189,13 +189,29 @@ function repPayments(el, params) {
   const t = (k) => pays.reduce((a, x) => a + (x.a[k] || 0), 0);
   const total = pays.reduce((a, x) => a + x.p.amount, 0);
   const data = pays.map(({ p, d, a, c }) => ({ date: p.date, receipt: p.receipt, account: d.number, customer: custName(c), method: p.method, reference: p.ref || '', amount: p.amount, fees: a.fees, interest: a.interest, principal: a.principal }));
-  el.innerHTML = `<form class="toolbar" id="rng">${field('From', 'from', from, { type: 'date' })}${field('To', 'to', to, { type: 'date' })}<button class="btn">Run</button>${exportBtn()}</form>
+  el.innerHTML = `<form class="toolbar" id="rng">${field('From', 'from', from, { type: 'date' })}${field('To', 'to', to, { type: 'date' })}<button class="btn">Run</button>${exportBtn()}<button type="button" class="btn" id="close">Print daily close</button><button type="button" class="btn sm" id="today">Today</button></form>
     <div class="kpis">${kpi('Total collected', money(total), `${pays.length} payments`, 'good')}${kpi('Principal', money(t('principal')))}${kpi('Interest', money(t('interest')))}${kpi('Fees', money(t('fees')))}</div>
     <section class="card"><h3>By method (for your deposit)</h3><table class="tbl"><tbody>${Object.entries(byMethod).map(([m, a]) => `<tr><td>${esc(m)}</td><td class="num">${money(a)}</td></tr>`).join('') || '<tr><td class="muted">No payments</td></tr>'}</tbody></table></section>
     <div class="table-wrap"><table class="tbl"><thead><tr><th>Date</th><th>Receipt</th><th>Customer</th><th>Method</th><th class="num">Amount</th><th class="num">Interest</th><th class="num">Principal</th></tr></thead><tbody>
     ${pays.map(({ p, d, a, c }) => `<tr data-href="#/account/${d.id}"><td>${fmtDate(p.date)}</td><td>#${p.receipt}</td><td>${esc(custName(c))}</td><td>${esc(p.method)}</td><td class="num">${money(p.amount)}</td><td class="num">${money(a.interest)}</td><td class="num">${money(a.principal)}</td></tr>`).join('')}
     </tbody></table></div>`;
   $('#rng', el).onsubmit = (e) => { e.preventDefault(); const f = formData(e.target); go(`reports?r=payments&from=${f.from}&to=${f.to}`); };
+  $('#today', el).onclick = () => go(`reports?r=payments&from=${todayISO()}&to=${todayISO()}`);
+  // Pickup payments are collected outside the loan, so they're listed for the deposit too
+  const pickups = db().deals.flatMap(d => (d.deferred || []).filter(x => x.paidDate && x.paidDate >= from && x.paidDate <= to).map(x => ({ x, d })));
+  $('#close', el).onclick = () => {
+    const pk = pickups.reduce((a, y) => a + (y.x.paidAmount || y.x.amount), 0);
+    const methods = { ...byMethod };
+    pickups.forEach(({ x }) => { const m = (x.method || 'Cash') + ' (pickup)'; methods[m] = (methods[m] || 0) + (x.paidAmount || x.amount); });
+    printHTML(`<div class="doc-print">${letterhead()}<h3>Daily close — ${from === to ? fmtDate(from) : fmtDate(from) + ' to ' + fmtDate(to)}</h3>
+      <table class="tbl"><thead><tr><th>Method</th><th class="num">Amount</th></tr></thead><tbody>${Object.entries(methods).map(([m, a]) => `<tr><td>${esc(m)}</td><td class="num">${money(a)}</td></tr>`).join('')}
+      <tr><td><b>Total to deposit</b></td><td class="num"><b>${money(total + pk)}</b></td></tr></tbody></table>
+      <p>Loan payments: ${pays.length} (${money(total)}) · principal ${money(t('principal'))} · interest ${money(t('interest'))} · fees ${money(t('fees'))}${pickups.length ? ` · pickup payments ${pickups.length} (${money(pk)})` : ''}</p>
+      <table class="tbl"><thead><tr><th>Receipt</th><th>Customer</th><th>Method</th><th class="num">Amount</th><th>By</th></tr></thead><tbody>
+      ${pays.map(({ p, c }) => `<tr><td>#${p.receipt}</td><td>${esc(custName(c))}</td><td>${esc(p.method)}</td><td class="num">${money(p.amount)}</td><td>${esc(p.by || '')}</td></tr>`).join('')}
+      ${pickups.map(({ x, d }) => `<tr><td>#${x.receipt || ''}</td><td>${esc(custName(getCustomer(d.customerId)))} (pickup)</td><td>${esc(x.method || '')}</td><td class="num">${money(x.paidAmount || x.amount)}</td><td></td></tr>`).join('')}</tbody></table>
+      <p class="sig">Counted by ____________ Verified by ____________</p></div>`);
+  };
   bindCSV(el, 'payments', data);
 }
 
@@ -247,29 +263,46 @@ export function viewSettings(el) {
       <p class="muted small">Confirm your rates, fees and late charges against Texas Finance Code ch. 348 (or your state's rules) and your contract forms.</p></section>
     <section class="card"><h3>Late fees</h3><div class="form-grid three">
       ${field('Grace period (days)', 'graceDays', s.graceDays, { type: 'number' })}${field('Late fee % of installment', 'lateFeePct', s.lateFeePct, { type: 'number' })}${field('Minimum late fee $', 'lateFeeMin', s.lateFeeMin, { type: 'number' })}
-      ${field('Maximum late fee $', 'lateFeeMax', s.lateFeeMax, { type: 'number' })}${field('NSF / returned payment fee $', 'nsfFee', s.nsfFee, { type: 'number' })}</div></section>
+      ${field('Maximum late fee $ (0 = no cap)', 'lateFeeMax', s.lateFeeMax, { type: 'number' })}${field('NSF / returned payment fee $', 'nsfFee', s.nsfFee, { type: 'number' })}${field('Deferment charge $', 'deferFee', s.deferFee, { type: 'number' })}</div>
+      <p class="muted small">Texas (Fin. Code §348.107): a late charge is allowed only when an installment is unpaid after the 15th day past due, at most 5% of the installment, once per installment. Payments always go to the installments due first, so an unpaid late fee never makes the next payment late (FTC Credit Practices Rule, 16 CFR 444.4). Texas caps the NSF fee at $30 (Bus. & Com. Code §3.506).</p>
+      ${s.graceDays < 15 || s.lateFeePct > 5 ? '<div class="alert bad">These late-fee settings are stricter on the customer than Texas allows.</div>' : ''}</section>
     <section class="card" id="automation"><h3>Reminders</h3><div class="form-grid three">
       ${field('Remind days before due', 'remindDaysBefore', s.remindDaysBefore, { type: 'number' })}${field('Late reminder days (comma list)', 'lateReminderDays', (s.lateReminderDays || []).join(', '))}${field('Insurance warning (days)', 'insuranceWarnDays', s.insuranceWarnDays, { type: 'number' })}
       ${field('Remind on the due date', 'remindOnDue', s.remindOnDue, { type: 'checkbox' })}</div>
       <h4>Message templates</h4><p class="muted small">Placeholders: {first} {last} {amount} {due} {days} {pastdue} {payoff} {vehicle} {dealer} {phone} {date}</p>
       <div class="form-grid">${field('Upcoming payment', 'tpl_upcoming', s.templates.upcoming, { type: 'textarea' })}${field('Due today', 'tpl_due', s.templates.due, { type: 'textarea' })}${field('Past due', 'tpl_late', s.templates.late, { type: 'textarea' })}${field('Insurance', 'tpl_insurance', s.templates.insurance, { type: 'textarea' })}</div>
+      <h4>Spanish messages <span class="muted small">(for customers set to Español)</span></h4>
+      <div class="form-grid">${field('Próximo pago', 'es_upcoming', s.templatesEs.upcoming, { type: 'textarea' })}${field('Vence hoy', 'es_due', s.templatesEs.due, { type: 'textarea' })}${field('Atrasado', 'es_late', s.templatesEs.late, { type: 'textarea' })}${field('Seguro', 'es_insurance', s.templatesEs.insurance, { type: 'textarea' })}</div>
       <h4>Automatic sending</h4>
       <p class="muted small">Paste a webhook from Zapier, Make or n8n that sends a text (Twilio) and/or an email (Gmail). Each reminder is posted as JSON: <code>type, message, phone, email, customer, subject</code>. With auto-send on, today's queue goes out whenever the app is open.</p>
       <div class="form-grid">${field('Webhook URL', 'webhookUrl', s.webhookUrl, { type: 'url', placeholder: 'https://hooks.zapier.com/…', cls: 'span2' })}${field('Send reminders automatically', 'autoSendWebhook', s.autoSendWebhook, { type: 'checkbox' })}<div><button type="button" class="btn sm" id="test">Send a test</button></div></div>
     </section>
+    <section class="card"><h3>Staff & security</h3><div class="form-grid three">
+      ${field('Staff names (comma separated)', 'staff', s.staff, { placeholder: 'Mohammed, Sara, Ali', cls: 'span2' })}${field('Auto-lock after minutes idle', 'lockMinutes', s.lockMinutes, { type: 'number' })}
+      ${field(s.pinHash ? 'New PIN (leave blank to keep)' : 'App PIN (4–8 digits)', 'newPin', '', { type: 'password', attrs: 'inputmode="numeric" autocomplete="new-password"' })}
+      ${s.pinHash ? field('Remove PIN', 'removePin', false, { type: 'checkbox' }) : ''}</div>
+      <p class="muted small">With staff names set, each person picks their name when opening the app; payments, reversals and changes are recorded under that name in the audit log. The PIN keeps casual eyes out on a shared computer — it is not bank-grade security, because the data itself lives in this browser.</p></section>
     <div class="row-gap"><button class="btn primary">Save settings</button></div>
   </form>
   <section class="card mt"><h3>Data</h3>
     <p class="muted">Everything is stored in this browser on this computer. Export a backup regularly, and import it on another device to move your data.</p>
-    <div class="row-gap"><button class="btn" id="exp">Export backup</button><label class="btn">Import backup<input type="file" id="imp" accept="application/json" hidden></label><button class="btn" id="demo">Load sample data</button><button class="btn danger" id="reset">Erase all data</button></div>
+    <div class="row-gap"><button class="btn" id="exp">Export backup</button><label class="btn">Import backup<input type="file" id="imp" accept="application/json" hidden></label><button class="btn" id="demo">Load sample data</button><button class="btn" id="undemo">Remove sample data</button><button class="btn danger" id="reset">Erase all data</button></div>
   </section>`;
-  $('#sf', el).onsubmit = (e) => {
+  $('#sf', el).onsubmit = async (e) => {
     e.preventDefault();
     const f = formData(e.target);
     const st = db().settings;
     Object.keys(DEFAULT_SETTINGS).forEach(k => { if (k in f) st[k] = f[k]; });
     st.lateReminderDays = String(f.lateReminderDays).split(/[,\s]+/).map(Number).filter(n => n > 0);
     st.templates = { upcoming: f.tpl_upcoming, due: f.tpl_due, late: f.tpl_late, insurance: f.tpl_insurance };
+    st.templatesEs = { upcoming: f.es_upcoming, due: f.es_due, late: f.es_late, insurance: f.es_insurance };
+    if (f.removePin) st.pinHash = '';
+    else if (f.newPin) {
+      if (!/^\d{4,8}$/.test(f.newPin)) return toast('PIN must be 4 to 8 digits');
+      st.pinHash = await hashPin(f.newPin);
+      try { sessionStorage.setItem('ihf.unlocked', '1'); } catch { /* ignore */ }
+    }
+    audit('settings', 'Settings saved');
     save(); toast('Settings saved'); render();
   };
   $('#test', el).onclick = async () => {
@@ -295,5 +328,65 @@ export function viewSettings(el) {
     } catch (err) { toast('Could not import: ' + err.message); }
   };
   $('#demo', el).onclick = async () => { const m = await import('./demo.js'); m.loadDemo(); toast('Sample data added'); go('dashboard'); };
+  $('#undemo', el).onclick = async () => { if (!confirm('Remove the sample customers, vehicles and accounts? Your own records stay.')) return; const m = await import('./demo.js'); m.removeDemo(); toast('Sample data removed'); go('dashboard'); };
   $('#reset', el).onclick = () => { if (confirm('Erase ALL customers, accounts and payments in this browser? Export a backup first.') && prompt('Type ERASE to confirm') === 'ERASE') { resetAll(); toast('All data erased'); go('dashboard'); } };
+}
+
+// ---------------- Repos & charge-offs ----------------
+function repLosses(el) {
+  const ds = db().deals.filter(d => ['repo', 'chargeoff'].includes(d.status) || d.repo);
+  const rows = ds.map(d => { const s = acct(d); const v = getVehicle(d.vehicleId) || {}; const recov = (d.payments || []).filter(p => !p.reversed && d.chargeOff && p.date > d.chargeOff.date).reduce((a, p) => a + p.amount, 0); return { d, s, v, recov }; });
+  const data = rows.map(({ d, s, v, recov }) => ({ account: d.number, customer: custName(getCustomer(d.customerId)), vehicle: vehicleName(v), status: d.status, repo_date: d.repo?.date || '', notice_sent: d.repo?.noticeSent || '', sale_date: d.repo?.saleDate || '', sale_price: d.repo?.salePrice || '', deficiency: s.payoff, charged_off: d.chargeOff?.amount || '', recoveries: recov }));
+  el.innerHTML = `<div class="row-gap">${exportBtn()}</div>
+    <div class="kpis">${kpi('In repo', rows.filter(r => r.d.status === 'repo').length)}${kpi('Charged off', money(rows.reduce((a, r) => a + (r.d.chargeOff?.amount || 0), 0)), '', 'bad')}${kpi('Recovered after charge-off', money(rows.reduce((a, r) => a + r.recov, 0)), '', 'good')}</div>
+    ${rows.length ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>Acct</th><th>Customer</th><th>Vehicle</th><th>Status</th><th>Repo</th><th>Notice</th><th>Sold</th><th class="num">Balance</th></tr></thead><tbody>
+    ${rows.map(({ d, s, v }) => `<tr data-href="#/account/${d.id}"><td>${d.number}</td><td>${esc(custName(getCustomer(d.customerId)))}</td><td>${esc(vehicleName(v))}</td><td>${esc(d.status)}</td><td>${d.repo?.date ? fmtDate(d.repo.date) : '—'}</td><td>${d.repo?.noticeSent ? fmtDate(d.repo.noticeSent) : (d.status === 'repo' ? '<span class="neg">not sent</span>' : '—')}</td><td>${d.repo?.salePrice ? money(d.repo.salePrice) : '—'}</td><td class="num">${money(s.payoff)}</td></tr>`).join('')}
+    </tbody></table></div>` : empty('No repossessions or charge-offs.')}`;
+  bindCSV(el, 'repos-chargeoffs', data);
+}
+
+// ---------------- Credit reporting (Metro 2-style) ----------------
+// Account status codes used by the credit bureaus' Metro 2 format.
+function metroStatus(d, s) {
+  if (d.status === 'paid') return '13';
+  if (d.status === 'repo') return '96';
+  if (d.status === 'chargeoff') return '97';
+  const dl = s.daysLate;
+  if (dl < 30) return '11';
+  if (dl < 60) return '71';
+  if (dl < 90) return '78';
+  if (dl < 120) return '80';
+  if (dl < 150) return '82';
+  if (dl < 180) return '83';
+  return '84';
+}
+function repCredit(el) {
+  const freqCode = { weekly: 'W', biweekly: 'B', semimonthly: 'E', monthly: 'M' };
+  const rows = db().deals.map(d => {
+    const s = acct(d); const c = getCustomer(d.customerId) || {};
+    const last = (d.payments || []).filter(p => !p.reversed).sort((a, b) => b.date.localeCompare(a.date))[0];
+    return {
+      consumer_account_number: d.number, portfolio_type: 'I', account_type: '00', date_opened: d.contractDate, highest_credit: d.amountFinanced,
+      terms_duration: d.term, terms_frequency: freqCode[d.frequency], scheduled_payment: d.payment, actual_payment: last?.amount || 0,
+      account_status: metroStatus(d, s), current_balance: s.payoff, amount_past_due: s.pastDue, charge_off_amount: d.chargeOff?.amount || 0,
+      date_of_last_payment: last?.date || '', date_closed: d.status === 'paid' ? (d.paidOffDate || '') : '', first_delinquency: s.daysLate ? s.schedule[s.paymentsMade]?.due || '' : '',
+      surname: c.lastName || '', first_name: c.firstName || '', dob: c.dob || '', address: c.address || '', city: c.city || '', state: c.state || '', zip: c.zip || '', phone: c.phone || '',
+    };
+  });
+  el.innerHTML = `<div class="callout small">Reporting payment history to Equifax, Experian and TransUnion helps good customers build credit — and gives everyone a reason to pay on time. The bureaus only take files from approved data furnishers (or through a reporting service), in their Metro 2 format. This export has the fields they need, with Metro 2 status codes (11 current, 71/78/80/82/83/84 late 30–180+ days, 13 paid, 96 repossessed, 97 charged off), ready for your reporting service to convert. Social Security numbers are not stored in this app; your reporting service will need them. Keep your reports accurate and correct disputes on time (FCRA).</div>
+    <div class="row-gap">${exportBtn()}</div>
+    <div class="table-wrap"><table class="tbl"><thead><tr><th>Acct</th><th>Customer</th><th>Status code</th><th class="num">Balance</th><th class="num">Past due</th><th>Last paid</th></tr></thead><tbody>
+    ${rows.map(r => `<tr><td>${r.consumer_account_number}</td><td>${esc(r.first_name + ' ' + r.surname)}</td><td>${r.account_status}</td><td class="num">${money(r.current_balance)}</td><td class="num">${money(r.amount_past_due)}</td><td>${r.date_of_last_payment ? fmtDate(r.date_of_last_payment) : '—'}</td></tr>`).join('')}
+    </tbody></table></div>`;
+  bindCSV(el, 'credit-reporting', rows);
+}
+
+// ---------------- Audit log ----------------
+function repAudit(el) {
+  const log = [...(db().audit || [])].reverse().slice(0, 500);
+  const data = log.map(a => ({ when: a.at, user: a.user, action: a.action, detail: a.detail, account: (db().deals.find(d => d.id === a.dealId) || {}).number || '' }));
+  el.innerHTML = `<div class="row-gap">${exportBtn()}</div>${log.length ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Account</th><th>Detail</th></tr></thead><tbody>
+    ${data.map((a, i) => `<tr ${log[i].dealId ? `data-href="#/account/${log[i].dealId}"` : ''}><td class="nowrap">${new Date(a.when).toLocaleString()}</td><td>${esc(a.user || '—')}</td><td>${esc(a.action)}</td><td>${a.account}</td><td>${esc(a.detail)}</td></tr>`).join('')}
+    </tbody></table></div>` : empty('Nothing recorded yet.')}`;
+  bindCSV(el, 'audit-log', data);
 }

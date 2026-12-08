@@ -14,10 +14,15 @@ export const DEFAULT_SETTINGS = {
   defaultFrequency: 'weekly',
   defaultInterestMethod: 'simple',
   autoFill: true,
-  graceDays: 10,
-  lateFeePct: 5,
+  graceDays: 15,           // Tex. Fin. Code 348.107: late charge only after the 15th day past due
+  lateFeePct: 5,           // ...and no more than 5% of the installment
   lateFeeMin: 0,
-  lateFeeMax: 25,
+  lateFeeMax: 0,           // 0 = no dollar cap
+  deferFee: 0,
+  pinHash: '',
+  staff: '',
+  lockMinutes: 30,
+  settingsVersion: 2,
   nsfFee: 30,
   maxPti: 25,              // max payment-to-income %
   remindDaysBefore: 2,
@@ -32,11 +37,17 @@ export const DEFAULT_SETTINGS = {
     late: 'Hi {first}, your {dealer} account is {days} days past due. Amount past due: {pastdue}. Please call {phone} today to avoid additional fees.',
     insurance: 'Hi {first}, our records show insurance on your {vehicle} expires {date}. Please send proof of coverage to {dealer} ({phone}).',
   },
+  templatesEs: {
+    upcoming: 'Hola {first}, le saluda {dealer}. Le recordamos que su pago de {amount} por su {vehicle} vence el {due}. ¡Gracias!',
+    due: 'Hola {first}, su pago de {amount} a {dealer} vence hoy ({due}). Puede pagar en persona o llamar al {phone}. ¡Gracias!',
+    late: 'Hola {first}, su cuenta con {dealer} tiene {days} días de atraso. Monto vencido: {pastdue}. Por favor llame hoy al {phone} para evitar cargos adicionales.',
+    insurance: 'Hola {first}, nuestros registros indican que el seguro de su {vehicle} vence el {date}. Por favor envíe comprobante de cobertura a {dealer} ({phone}).',
+  },
 };
 
 const empty = () => ({
   settings: structuredClone(DEFAULT_SETTINGS),
-  customers: [], vehicles: [], deals: [], reminderLog: [], counters: { deal: 1000, receipt: 5000 },
+  customers: [], vehicles: [], deals: [], reminderLog: [], audit: [], counters: { deal: 1000, receipt: 5000 },
 });
 
 let state = load();
@@ -48,9 +59,16 @@ function load() {
     if (!raw) return empty();
     const data = JSON.parse(raw);
     const base = empty();
+    const st = data.settings || {};
+    // One-time move off the old defaults that were below Texas rules
+    if (!st.settingsVersion) {
+      if (st.graceDays === 10) st.graceDays = 15;
+      if (st.lateFeeMax === 25) st.lateFeeMax = 0;
+      st.settingsVersion = 2;
+    }
     return {
       ...base, ...data,
-      settings: { ...base.settings, ...data.settings, templates: { ...base.settings.templates, ...(data.settings?.templates || {}) } },
+      settings: { ...base.settings, ...st, templates: { ...base.settings.templates, ...(st.templates || {}) }, templatesEs: { ...base.settings.templatesEs, ...(st.templatesEs || {}) } },
       counters: { ...base.counters, ...(data.counters || {}) },
     };
   } catch (e) {
@@ -67,12 +85,23 @@ export function save() {
 function alertStorage(e) { console.error(e); window.dispatchEvent(new CustomEvent('ihf-toast', { detail: 'Storage is full — export a backup.' })); }
 
 export const db = () => state;
+
+// ---- Who is using the app (picked on the lock screen) & audit trail ----
+export const currentUser = () => { try { return sessionStorage.getItem('ihf.user') || ''; } catch { return ''; } };
+export function audit(action, detail = '', dealId = null) {
+  (state.audit = state.audit || []).push({ at: new Date().toISOString(), user: currentUser(), action, detail, dealId });
+  if (state.audit.length > 5000) state.audit = state.audit.slice(-5000);
+}
+export async function hashPin(pin) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('ihf:' + pin));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
 export const onChange = (fn) => listeners.add(fn);
 export const uid = (p = '') => p + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
 
 export function replaceAll(data) {
   const base = empty();
-  state = { ...base, ...data, settings: { ...base.settings, ...(data.settings || {}), templates: { ...base.settings.templates, ...(data.settings?.templates || {}) } } };
+  state = { ...base, ...data, settings: { ...base.settings, ...(data.settings || {}), templates: { ...base.settings.templates, ...(data.settings?.templates || {}) }, templatesEs: { ...base.settings.templatesEs, ...(data.settings?.templatesEs || {}) } } };
   save();
 }
 export function resetAll() { state = empty(); save(); }

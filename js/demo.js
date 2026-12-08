@@ -35,7 +35,7 @@ export function loadDemo() {
   const vehicles = cars.map((c, i) => ({
     id: uid('v'), stock: 'A' + (101 + i), year: c[0], make: c[1], model: c[2], vin: c[3], price: c[4], cost: c[5],
     reconCost: 450, mileage: 90000 + i * 7311, color: ['Black', 'White', 'Silver', 'Gray', 'Blue'][i % 5],
-    status: 'available', purchasedDate: addDays(today, -400 + i * 20), createdAt: new Date().toISOString(),
+    status: 'available', purchasedDate: addDays(today, -400 + i * 20), createdAt: new Date().toISOString(), demo: true,
   }));
   state.vehicles.push(...vehicles);
 
@@ -45,7 +45,7 @@ export function loadDemo() {
       address: `${1200 + i * 37} ${['Culebra Rd', 'Bandera Rd', 'Marbach Rd', 'Potranco Rd'][i % 4]}`, city: 'San Antonio', state: 'TX', zip: '78251',
       timeOnJob: `${1 + i % 4} yrs`, residenceType: i % 2 ? 'Rent' : 'Own', prefersText: true,
       references: [{ name: 'Reference ' + (i + 1), phone: '(210) 555-01' + (50 + i), relation: 'Friend' }],
-      createdAt: new Date().toISOString(),
+      createdAt: new Date().toISOString(), demo: true, language: i === 3 ? 'es' : 'en',
     };
     state.customers.push(cust);
     const v = vehicles[i];
@@ -62,7 +62,7 @@ export function loadDemo() {
       apr: input.apr, payment: calc.payment, amountFinanced: calc.amountFinanced, cashPrice: v.price, docFee: s.docFee, titleFees: s.titleFees,
       salesTax: calc.salesTax, cashDown: input.cashDown, serviceContract: 0, gap: 0, otherFees: 0, tradeAllowance: 0, tradePayoff: 0,
       totalOfPayments: calc.totalOfPayments, financeCharge: calc.financeCharge, status: 'active', interestMethod: i % 3 === 2 ? 'fixed' : 'simple', payments: [], adjustments: [], waivedFees: [],
-      notes: [], promises: [], deferred: [], docIds: [],
+      notes: [], promises: [], deferred: [], docIds: [], demo: true,
       gps: { device: i % 2 ? 'GPS-' + (7000 + i) : '', provider: i % 2 ? 'PassTime' : '', starterInterrupt: i % 2 === 1 },
       insurance: { carrier: ['Progressive', 'GEICO', 'State Farm', 'Allstate'][i % 4], policy: 'POL' + (88000 + i), expires: addDays(today, [120, 9, 200, -5, 60, 300, 40, 170][i]), lienholderListed: i !== 4 },
       createdAt: new Date().toISOString(),
@@ -100,5 +100,18 @@ export function loadDemo() {
     state.deals.push(deal);
   });
   // remaining inventory stays available
+  save();
+}
+
+// Removes only the sample records (flagged demo, or the original sample customers / VINs)
+const DEMO_VINS = new Set(cars.map(c => c[3]));
+export function removeDemo() {
+  const st = db();
+  const isDemoCust = (c) => c.demo || /@example\.com$/.test(c.email || '');
+  const custIds = new Set(st.customers.filter(isDemoCust).map(c => c.id));
+  st.deals = st.deals.filter(d => !(d.demo || custIds.has(d.customerId)));
+  st.customers = st.customers.filter(c => !custIds.has(c.id));
+  st.vehicles = st.vehicles.filter(v => !(v.demo || DEMO_VINS.has(v.vin)) || st.deals.some(d => d.vehicleId === v.id));
+  if (st.settings.dealerName === 'Demo Motors LLC') st.settings.dealerName = 'My Dealership';
   save();
 }

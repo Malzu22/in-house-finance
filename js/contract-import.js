@@ -55,6 +55,34 @@ function toISODate(s) {
   return `${y}-${String(m[1]).padStart(2, '0')}-${String(m[2]).padStart(2, '0')}`;
 }
 
+// OCR for scanned contracts and photos (Tesseract, runs in the browser)
+const TESS = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+export async function ocrFile(file, onProgress = () => {}) {
+  await loadScript(TESS);
+  const images = [];
+  if (file.type === 'application/pdf') {
+    await loadScript(PDFJS);
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = WORKER;
+    const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    for (let p = 1; p <= Math.min(pdf.numPages, 4); p++) {
+      const page = await pdf.getPage(p);
+      const vp = page.getViewport({ scale: 2 });
+      const canvas = document.createElement('canvas');
+      canvas.width = vp.width; canvas.height = vp.height;
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+      images.push(canvas);
+    }
+  } else images.push(file);
+  const worker = await window.Tesseract.createWorker('eng', 1, { logger: m => m.status === 'recognizing text' && onProgress(Math.round(m.progress * 100)) });
+  let text = '';
+  for (let i = 0; i < images.length; i++) {
+    const { data } = await worker.recognize(images[i]);
+    text += data.text + '\n';
+  }
+  await worker.terminate();
+  return text;
+}
+
 export function extractContract(text) {
   const t = text.replace(/ /g, ' ');
   const r = {};

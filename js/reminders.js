@@ -1,6 +1,6 @@
 // Builds today's reminder queue from account status and sends via SMS/email links or a webhook.
-import { db, save, getCustomer, getVehicle } from './store.js';
-import { serviceAccount, todayISO, daysBetween, fmtMoney, fmtDate } from './finance.js';
+import { db, save, getCustomer, getVehicle, audit } from './store.js';
+import { serviceAccount, todayISO, daysBetween, addDays, fmtMoney, fmtDate } from './finance.js';
 
 export function vehicleName(v) { return v ? [v.year, v.make, v.model].filter(Boolean).join(' ') : 'vehicle'; }
 
@@ -22,13 +22,15 @@ export function buildQueue(asOf = todayISO()) {
       first: c.firstName, last: c.lastName, dealer: settings.dealerName, phone: settings.dealerPhone,
       vehicle: vehicleName(v), days: s.daysLate, pastdue: fmtMoney(s.pastDue + s.feesOwed), payoff: fmtMoney(s.payoff),
     };
+    const tpl = c.language === 'es' ? { ...settings.templates, ...settings.templatesEs } : settings.templates;
     const push = (type, key, extra) => {
       if (sent.has(key)) return;
       const c2 = { ...ctx, ...extra };
-      items.push({ key, type, dealId: d.id, customer: c, phone: c.phone, email: c.email, message: fillTemplate(settings.templates[type], c2), daysLate: s.daysLate });
+      items.push({ key, type, dealId: d.id, customer: c, phone: c.phone, email: c.email, lang: c.language || 'en', message: fillTemplate(tpl[type], c2), daysLate: s.daysLate });
     };
-    // Upcoming
-    if (s.nextDue && s.pastDue <= 0.005 && daysBetween(asOf, s.nextDue) === +settings.remindDaysBefore) {
+    // Upcoming — any time inside the window, so a day the app wasn't opened is not missed
+    const until = s.nextDue ? daysBetween(asOf, s.nextDue) : -1;
+    if (s.nextDue && s.pastDue <= 0.005 && until >= 1 && until <= +settings.remindDaysBefore) {
       push('upcoming', `${d.id}|upcoming|${s.nextDue}`, { amount: fmtMoney(s.nextAmount), due: fmtDate(s.nextDue) });
     }
     // Due today
@@ -37,9 +39,12 @@ export function buildQueue(asOf = todayISO()) {
       push('due', `${d.id}|due|${asOf}`, { amount: fmtMoney(s.pastDue + s.feesOwed), due: fmtDate(asOf) });
     }
     // Late
-    const lateDays = (settings.lateReminderDays || []).map(Number);
-    if (s.daysLate > 0 && lateDays.includes(s.daysLate)) {
-      push('late', `${d.id}|late|${asOf}`, { amount: fmtMoney(s.pastDue + s.feesOwed), due: fmtDate(asOf) });
+    // Late — the highest step reached (e.g. 1, 5, 10 days); each step is sent once per late installment
+    const steps = (settings.lateReminderDays || []).map(Number).filter(n => n > 0).sort((a, b) => a - b);
+    const step = steps.filter(n => n <= s.daysLate).pop();
+    if (s.daysLate > 0 && step) {
+      const lateSince = addDays(asOf, -s.daysLate);
+      push('late', `${d.id}|late|${lateSince}|${step}`, { amount: fmtMoney(s.pastDue + s.feesOwed), due: fmtDate(lateSince) });
     }
     // Insurance
     const exp = d.insurance?.expires;
@@ -60,6 +65,7 @@ export function mailLink(email, subject, msg) {
 
 export function logSent(item, channel) {
   const state = db();
+  audit('reminder', `${item.type} by ${channel}`, item.dealId);
   state.reminderLog.push({ key: item.key, type: item.type, dealId: item.dealId, channel, date: new Date().toISOString(), message: item.message });
   const d = state.deals.find(x => x.id === item.dealId);
   if (d) (d.notes = d.notes || []).push({ id: Math.random().toString(36).slice(2), date: new Date().toISOString(), type: 'reminder', text: `${item.type} reminder sent by ${channel}: ${item.message}` });

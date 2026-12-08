@@ -123,12 +123,23 @@ export function amortize(principal, apr, n, frequency, payment) {
   return rows;
 }
 
+// Due date of installment i after deferments (extensions) and due-date changes
+export function adjustedDue(deal, i) {
+  let periods = 0, days = 0;
+  for (const c of deal.scheduleChanges || []) {
+    if (i < c.fromIdx) continue;
+    if (c.type === 'defer') periods += +c.periods || 0;
+    else if (c.type === 'shift') days += +c.days || 0;
+  }
+  return addDays(dueDate(deal.firstDue, deal.frequency, i + periods), days);
+}
+
 export function scheduleFor(deal) {
   const rows = amortize(deal.amountFinanced, deal.apr, deal.term, deal.frequency, deal.payment);
   let cum = 0;
   return rows.map((r, i) => {
     cum = r2(cum + r.payment);
-    return { ...r, due: dueDate(deal.firstDue, deal.frequency, i), cumulative: cum };
+    return { ...r, due: adjustedDue(deal, i), cumulative: cum };
   });
 }
 
@@ -198,16 +209,28 @@ export function serviceAccount(deal, settings, asOf = todayISO()) {
       else if (a.type === 'waive') feesOwed = r2(Math.max(0, feesOwed - amt));
       else if (a.type === 'principal') principal = r2(principal + amt);
     } else if (ev.kind === 'pay') {
+      // Installments due by this date are covered first, late fees only from any extra.
+      // This keeps an unpaid late fee from making the next payment "late" (no fee pyramiding, 16 CFR 444.4).
       let amt = r2(ev.p.amount);
       totalPaid = r2(totalPaid + amt);
-      const toFees = Math.min(amt, feesOwed); amt = r2(amt - toFees); feesOwed = r2(feesOwed - toFees);
-      const toInt = Math.min(amt, interestOwed); amt = r2(amt - toInt); interestOwed = r2(interestOwed - toInt);
-      const toPrin = Math.min(amt, principal); amt = r2(amt - toPrin); principal = r2(principal - toPrin);
+      let dueToDate = 0;
+      for (const x of sched) { if (x.due <= ev.date) dueToDate = x.cumulative; else break; }
+      const instPart = Math.min(amt, Math.max(0, r2(dueToDate - paidToInstallments)));
+      let toInt = 0, toPrin = 0;
+      const payInstallment = (cash) => {
+        const i1 = Math.min(cash, interestOwed); interestOwed = r2(interestOwed - i1); cash = r2(cash - i1);
+        const p1 = Math.min(cash, principal); principal = r2(principal - p1); cash = r2(cash - p1);
+        toInt = r2(toInt + i1); toPrin = r2(toPrin + p1);
+        return cash;
+      };
+      let left = r2(amt - instPart) + payInstallment(instPart);
+      const toFees = Math.min(left, feesOwed); left = r2(left - toFees); feesOwed = r2(feesOwed - toFees);
+      amt = payInstallment(left);
       const overpay = amt;
       totalFeesPaid = r2(totalFeesPaid + toFees); totalInterestPaid = r2(totalInterestPaid + toInt); totalPrincipalPaid = r2(totalPrincipalPaid + toPrin);
       paidToInstallments = r2(paidToInstallments + (ev.p.amount - toFees));
       allocations[ev.p.id] = { fees: r2(toFees), interest: r2(toInt), principal: r2(toPrin), overpay: r2(overpay), balanceAfter: principal };
-      if (principal <= 0.004 && interestOwed <= 0.004 && !paidOffDate) paidOffDate = ev.date;
+      if (principal <= 0.004 && interestOwed <= 0.004 && feesOwed <= 0.004 && !paidOffDate) paidOffDate = ev.date;
     }
   }
   accrueTo(asOf);

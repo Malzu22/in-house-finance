@@ -15,7 +15,7 @@ Built after reviewing the leading BHPH systems (DealerCenter, Frazer, Wayne Reav
 - Prints a TIL summary and full payment schedule
 
 **Upload a signed contract**
-- Drop a retail installment contract PDF; buyer, co-buyer, phone, email, address, VIN, year/make/model, APR, amount financed, payment, number of payments, frequency and dates are read from it
+- Drop a retail installment contract PDF, a scanned PDF or a phone photo (scans are read with OCR); buyer, co-buyer, phone, email, address, VIN, year/make/model, APR, amount financed, payment, number of payments, frequency and dates are read from it
 - Review, then the customer file and account are created and the PDF is attached
 
 **Loan servicing**
@@ -36,11 +36,25 @@ Built after reviewing the leading BHPH systems (DealerCenter, Frazer, Wayne Reav
 - Editable message templates with placeholders
 - Send by text or email with one tap, or fully automatic through a webhook (Zapier, Make or n8n → Twilio SMS / Gmail)
 
+**Servicing tools**
+- Deferments / extensions (Texas: up to 3 months per deferment) with printable agreement; due-date changes to match paydays
+- Repossession tracking (agent, fees, notice of sale, personal property), collateral sale with deficiency/surplus, charge-off and recoveries, reinstatement
+- Correct contract terms (logged), payment coupons, bill of sale, paid-in-full / lien release letter, pickup-payment receipts
+- Fixed-payment (precomputed) or simple-interest contracts; deal approval score on the desk
+
+**Compliance built in**
+- Texas late charge: only after 15 days past due, max 5%, once per installment (Fin. Code §348.107)
+- Payments cover installments before late fees, so late fees never pyramid (16 CFR 444.4)
+
+**Staff & security** — optional PIN lock with auto-lock, staff sign-in, audit log of every payment, reversal and change
+
 **Insurance tracking** — carrier, policy, expiration, lienholder listed; lapsed/expiring alerts
 
 **Customers & inventory** — full credit-app fields with references; inventory with cost, recon, price, days in stock; repos return to inventory
 
-**Reports** — portfolio summary, aging, payments received by date (with deposit totals by method), 8-week cash forecast, inventory, deal log; CSV export
+**Reports** — portfolio summary, aging, payments received and printable daily close, 8-week cash forecast, inventory, deal log, repos & charge-offs, credit-reporting export (Metro 2 status codes), audit log; CSV export
+
+**Reminders in English or Spanish**, per customer; reminders catch up if the app wasn't opened on the exact day
 
 **Documents** — attach contracts, IDs, proof of income, insurance cards, photos to each account
 

@@ -3,7 +3,7 @@ import { deskDeal, todayISO, addDays, fmtMoney as money, fmtDate, FREQUENCIES, t
 import { esc, $, $$, field, formData, toast, modal, closeModal } from './ui.js';
 import { go, render, pageHead, empty, custName, acct, kpi, printTIL } from './app.js';
 import { vehicleName } from './reminders.js';
-import { pdfText, extractContract } from './contract-import.js';
+import { pdfText, extractContract, ocrFile } from './contract-import.js';
 import { autofillToggle, wireVin, wireAddress } from './autofill.js';
 
 export const METHOD_OPTIONS = [['simple', 'Simple interest (daily)'], ['fixed', 'Fixed payment (precomputed)']];
@@ -23,7 +23,8 @@ export function customerFields(c = {}, prefix = '') {
     ${field('Gross monthly income', n('income'), c.income, { type: 'number' })}${field('Time on job', n('timeOnJob'), c.timeOnJob)}
     ${field('Residence', n('residenceType'), c.residenceType || 'Rent', { options: ['Rent', 'Own', 'Family', 'Other'] })}${field('Rent / mortgage', n('housing'), c.housing, { type: 'number' })}
     ${field('Co-buyer name', n('coBuyer'), c.coBuyer)}${field('Co-buyer phone', n('coBuyerPhone'), c.coBuyerPhone, { type: 'tel' })}
-    ${field('Prefers text reminders', n('prefersText'), c.prefersText !== false, { type: 'checkbox', cls: 'span2' })}`;
+    ${field('Reminder language', n('language'), c.language || 'en', { options: [['en', 'English'], ['es', 'Español (Spanish)']] })}
+    ${field('Prefers text reminders', n('prefersText'), c.prefersText !== false, { type: 'checkbox' })}`;
 }
 function referencesBlock(refs = []) {
   const rows = [...refs, {}, {}].slice(0, Math.max(3, refs.length + 1));
@@ -35,7 +36,7 @@ function readRefs(f) {
   return refs;
 }
 const pick = (f, prefix, keys) => Object.fromEntries(keys.map(k => [k, f[prefix + k]]));
-const CUST_KEYS = ['firstName', 'lastName', 'phone', 'email', 'address', 'city', 'state', 'zip', 'dob', 'dl', 'employer', 'employerPhone', 'income', 'timeOnJob', 'residenceType', 'housing', 'coBuyer', 'coBuyerPhone', 'prefersText'];
+const CUST_KEYS = ['language', 'firstName', 'lastName', 'phone', 'email', 'address', 'city', 'state', 'zip', 'dob', 'dl', 'employer', 'employerPhone', 'income', 'timeOnJob', 'residenceType', 'housing', 'coBuyer', 'coBuyerPhone', 'prefersText'];
 
 function vehicleFields(v = {}) {
   return `${field('Stock #', 'stock', v.stock)}${field('VIN', 'vin', v.vin, { attrs: 'maxlength="17" style="text-transform:uppercase"' })}
@@ -168,6 +169,9 @@ export function viewDealDesk(el, _id, params) {
     const cust = getCustomer(f.customerId);
     const income = +(cust?.income || f.c_income || 0);
     const pti = income ? monthly / income * 100 : null;
+    const custInfo = cust || pick(f, 'c_', CUST_KEYS);
+    const refs = cust ? (cust.references || []).length : readRefs(f).length;
+    const score = dealScore({ pti, maxPti: settings.maxPti, downPct: (+f.cashPrice ? r.totalDown / +f.cashPrice * 100 : 0), timeOnJob: custInfo.timeOnJob, residence: custInfo.residenceType, refs, phone: custInfo.phone, employer: custInfo.employer });
     const veh = getVehicle(f.vehicleId);
     const cost = veh ? (+veh.cost || 0) + (+veh.reconCost || 0) : +(f.v_cost || 0);
     const profit = cost ? r2((+f.cashPrice || 0) - cost) : null;
@@ -193,6 +197,7 @@ export function viewDealDesk(el, _id, params) {
         <dt>Payment-to-income</dt><dd>${pti == null ? '<span class="muted">Add income</span>' : `<span class="${pti > settings.maxPti ? 'neg' : 'pos'}">${pti.toFixed(1)}%</span> <span class="muted small">max ${settings.maxPti}%</span>`}</dd>
         ${profit != null ? `<dt>Front-end gross</dt><dd>${money(profit)}</dd><dt>Advance vs. cost</dt><dd>${ltv.toFixed(0)}%</dd><dt>Cash in vs. cost</dt><dd>${(r.totalDown / cost * 100).toFixed(0)}%</dd>` : ''}
       </dl>
+      <div class="score score-${score.grade}"><div><span>Deal score</span><b>${score.points}/100 · ${score.grade}</b></div><small>${esc(score.notes.join(' · '))}</small></div>
       ${pti != null && pti > settings.maxPti ? `<div class="alert warn">Payment is ${pti.toFixed(0)}% of income — above your ${settings.maxPti}% limit. Consider more down or a longer term.</div>` : ''}
       ${r.amountFinanced <= 0 ? '<div class="alert bad">Nothing to finance — check price and down payment.</div>' : ''}`;
   }
@@ -249,7 +254,7 @@ export function viewImport(el) {
     <div class="dropzone big" id="dz">
       <p><strong>Drop the contract PDF here</strong></p>
       <p>or <label class="btn">Choose file<input type="file" id="file" accept="application/pdf,image/*" hidden></label></p>
-      <p class="muted small">Works with text-based PDFs (DealerCenter, Frazer, Reynolds and most e-contract forms). Scanned photos are attached, but you'll type the numbers.</p>
+      <p class="muted small">Works with e-contract PDFs, scanned PDFs and phone photos of a contract (scans are read with OCR — double-check the numbers).</p>
     </div>
     <div id="result"></div>`;
   const handle = async (file) => {
@@ -260,9 +265,17 @@ export function viewImport(el) {
     await putDoc({ id: docId, name: file.name, type: file.type, size: file.size, added: new Date().toISOString(), blob: file });
     let data = {}, text = '';
     if (file.type === 'application/pdf') {
-      try { text = await pdfText(await file.arrayBuffer()); data = extractContract(text); }
-      catch (e) { console.warn(e); toast('Could not read the PDF text — fill in manually'); }
+      try { text = await pdfText(await file.arrayBuffer()); }
+      catch (e) { console.warn(e); }
     }
+    // Scanned PDF or a photo of the contract: read it with OCR
+    if (text.replace(/\s/g, '').length < 80 && (file.type === 'application/pdf' || file.type.startsWith('image/'))) {
+      try {
+        res.innerHTML = '<div class="card"><p>This looks like a scan — reading the text with OCR… <b id="ocrp">0%</b></p><p class="muted small">This can take 20–60 seconds.</p></div>';
+        text = await ocrFile(file, (pct) => { const e = $('#ocrp', res); if (e) e.textContent = pct + '%'; });
+      } catch (e) { console.warn(e); toast('Could not read the scan — fill in manually'); }
+    }
+    if (text) data = extractContract(text);
     const found = Object.keys(data).length;
     // Match an existing customer / vehicle
     const existingC = db().customers.find(c => data.lastName && c.lastName?.toLowerCase() === data.lastName.toLowerCase() && c.firstName?.toLowerCase() === data.firstName?.toLowerCase());
@@ -385,4 +398,20 @@ export function viewVehicle(el, id) {
     toast('Saved'); if (isNew) go('vehicle/' + rec.id); else render();
   };
   $('#del', el)?.addEventListener('click', () => { if (confirm('Delete this vehicle?')) { db().vehicles = db().vehicles.filter(x => x.id !== v.id); save(); go('inventory'); } });
+}
+
+// Simple in-house approval scorecard (stability, ability to pay, skin in the game)
+export function dealScore({ pti, maxPti = 25, downPct = 0, timeOnJob = '', residence = '', refs = 0, phone = '', employer = '' }) {
+  let pts = 0; const notes = [];
+  if (pti == null) notes.push('no income entered');
+  else if (pti <= maxPti * 0.6) pts += 30; else if (pti <= maxPti * 0.8) pts += 24; else if (pti <= maxPti) pts += 16; else notes.push('payment too high for income');
+  if (downPct >= 20) pts += 25; else if (downPct >= 12) pts += 18; else if (downPct >= 6) pts += 10; else notes.push('low down payment');
+  const yrs = (() => { const m = String(timeOnJob).match(/(\d+(?:\.\d+)?)\s*(y|yr|year|m|mo|month)?/i); if (!m) return null; return /^m/i.test(m[2] || 'y') ? +m[1] / 12 : +m[1]; })();
+  if (yrs == null) notes.push('time on job missing'); else if (yrs >= 2) pts += 20; else if (yrs >= 1) pts += 14; else if (yrs >= 0.5) pts += 8; else notes.push('new on the job');
+  pts += { Own: 10, Rent: 6, Family: 5 }[residence] ?? 3;
+  pts += Math.min(10, refs * 4); if (refs < 2) notes.push('fewer than 2 references');
+  if (phone) pts += 3; if (employer) pts += 2;
+  const grade = pts >= 75 ? 'A' : pts >= 60 ? 'B' : pts >= 45 ? 'C' : 'D';
+  if (!notes.length) notes.push('solid file');
+  return { points: Math.min(100, pts), grade, notes };
 }
