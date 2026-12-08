@@ -156,32 +156,62 @@ export function extractContract(text) {
 // ---------------- Claude reads the contract (artifact mode) ----------------
 import { askClaudeJSON, claudeImageLimit } from './platform.js';
 
-async function pdfPagesAsImages(file, maxPages) {
+// A deal packet can run 30+ pages (contract, credit application, buyer's order, title forms, disclosures).
+// Read the text of every page, score each page for what we need, and send Claude the best ones.
+const PAGE_SIGNS = [
+  [/ANNUAL\s+PERCENTAGE\s+RATE/i, 10], [/Amount\s+Financed/i, 6], [/Retail\s+Installment/i, 6], [/Itemization/i, 5], [/Total\s+of\s+Payments/i, 4],
+  [/Date\s+of\s+Birth|\bD\.?\s?O\.?\s?B\b|Birth\s*date/i, 9], [/Credit\s+Application|Applicant/i, 5], [/Driver'?s?\s+Licen[cs]e|\bDL\s*(#|No)/i, 7],
+  [/Employer|Monthly\s+Income|Time\s+(on|at)\s+(job|address)/i, 3], [/Buyer'?s\s+Order|Bill\s+of\s+Sale|Purchase\s+Agreement/i, 4],
+  [/Odometer/i, 2], [/\b[A-HJ-NPR-Z0-9]{17}\b/, 2], [/Deferred\s+Down|Pick-?up\s+Payment/i, 4], [/Insurance/i, 1],
+];
+function scorePage(text) {
+  const t = text || '';
+  let score = PAGE_SIGNS.reduce((a, [re, w]) => a + (re.test(t) ? w : 0), 0);
+  if (t.replace(/\s/g, '').length < 250) score += 4;   // little text: likely a scan, ID card or photo
+  return score;
+}
+async function renderPage(page) {
+  const vp0 = page.getViewport({ scale: 1 });
+  const scale = Math.min(2.2, 1600 / Math.max(vp0.width, vp0.height));
+  const vp = page.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(vp.width); canvas.height = Math.round(vp.height);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+  return new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.88));
+}
+async function pdfPagesAsImages(file, maxPages, onStatus = () => {}) {
   await loadScript(PDFJS);
   window.pdfjsLib.GlobalWorkerOptions.workerSrc = WORKER;
   const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-  const out = [];
-  let text = '';
+  const pages = [];
   for (let p = 1; p <= pdf.numPages; p++) {
+    if (p % 5 === 1) onStatus(`Scanning page ${p} of ${pdf.numPages}…`);
     const page = await pdf.getPage(p);
-    try { const tc = await page.getTextContent(); text += tc.items.map(i => i.str).join(' ') + '\n\n'; } catch { /* scanned page */ }
-    if (out.length < maxPages) {
-      const vp0 = page.getViewport({ scale: 1 });
-      const scale = Math.min(2.2, 1600 / Math.max(vp0.width, vp0.height));
-      const vp = page.getViewport({ scale });
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(vp.width); canvas.height = Math.round(vp.height);
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
-      out.push(await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.88)));
-    }
+    let text = '';
+    try { const tc = await page.getTextContent(); text = tc.items.map(i => i.str).join(' ').replace(/\s+/g, ' ').trim(); } catch { /* scanned page */ }
+    pages.push({ n: p, text, score: scorePage(text) });
   }
-  return { images: out, text, pages: pdf.numPages };
+  // The best pages, by score, become images (kept in page order)
+  const ranked = [...pages].sort((a, b) => b.score - a.score || a.n - b.n);
+  const picked = ranked.slice(0, maxPages).sort((a, b) => a.n - b.n);
+  const images = [];
+  for (const pg of picked) { onStatus(`Preparing page ${pg.n}…`); images.push(await renderPage(await pdf.getPage(pg.n))); }
+  // Text of the most useful pages, within the size Claude can take in one request
+  let budget = 150000, text = '';
+  for (const pg of ranked) {
+    if (!pg.text || pg.score <= 0 && text) continue;
+    const chunk = `--- Page ${pg.n} ---\n${pg.text}\n\n`;
+    if (chunk.length > budget) continue;
+    budget -= chunk.length; pg.inText = true;
+  }
+  text = pages.filter(pg => pg.inText).map(pg => `--- Page ${pg.n} ---\n${pg.text}`).join('\n\n');
+  return { images, imagePages: picked.map(pg => pg.n), text, pages: pdf.numPages, textPages: pages.filter(pg => pg.inText).length };
 }
 
 const FIELDS = `{
-  "buyer": {"firstName": "", "lastName": "", "address": "street only", "city": "", "state": "2-letter", "zip": "", "phone": "", "email": "", "dob": "YYYY-MM-DD", "dl": "driver's license number"},
+  "buyer": {"firstName": "", "lastName": "", "address": "street only", "city": "", "state": "2-letter", "zip": "", "phone": "", "email": "", "dob": "YYYY-MM-DD", "dl": "driver's license number", "dlState": "2-letter", "employer": "", "employerPhone": "", "monthlyIncome": 0, "timeOnJob": "", "residenceType": "Rent|Own|Family|Other", "housingPayment": 0},
   "coBuyer": {"name": "", "phone": ""},
   "vehicle": {"vin": "17 characters", "year": "", "make": "", "model": "", "trim": "", "color": "", "mileage": 0, "newOrUsed": "new|used"},
   "contractDate": "YYYY-MM-DD",
@@ -195,24 +225,26 @@ const FIELDS = `{
   "interestMethod": "simple|fixed",
   "lateCharge": "the late charge terms as written",
   "seller": "dealer name on the contract",
-  "notes": ["anything unclear, hand-written, crossed out, or numbers that don't add up"],
+  "references": [{"name": "", "phone": "", "relation": ""}],
+  "sources": {"dob": "page number it came from", "dl": "page number", "apr": "page number"},
+  "notes": ["anything unclear, hand-written, crossed out, missing, or numbers that don't add up"],
   "confidence": "high|medium|low"
 }`;
 
 /** Ask Claude to read a contract file (PDF or photo). Returns the parsed fields. */
 export async function readContractWithClaude(file, onStatus = () => {}) {
   const maxImages = await claudeImageLimit();
-  let images = [], text = '', pages = 1;
+  let images = [], text = '', pages = 1, imagePages = [], textPages = 0;
   if (file.type === 'application/pdf') {
-    onStatus('Preparing the pages…');
-    ({ images, text, pages } = await pdfPagesAsImages(file, Math.max(0, Math.min(maxImages, 8))));
+    onStatus('Opening the document…');
+    ({ images, text, pages, imagePages, textPages } = await pdfPagesAsImages(file, Math.max(0, Math.min(maxImages, 10)), onStatus));
   } else if (file.type.startsWith('image/')) {
     if (!maxImages) throw new Error('This view cannot send images to Claude — upload the PDF instead.');
     images = [file];
   } else throw new Error('Upload a PDF or a photo of the contract.');
   if (!images.length && text.replace(/\s/g, '').length < 80) throw new Error('No readable pages — try a PDF or a clearer photo.');
   onStatus(`Claude is reading ${pages > 1 ? pages + ' pages' : 'the contract'}…`);
-  const prompt = `You are reading a US motor vehicle retail installment contract (buy here pay here / in-house financing) for a car dealership's records. ${images.length ? `The ${images.length} image(s) are its page(s) in order${pages > images.length ? ` (the first ${images.length} of ${pages})` : ''}.` : ''}${text.trim() ? ' The text layer extracted from the PDF is below; use it to confirm numbers, but trust the page images for layout, checked boxes and handwriting.' : ''}
+  const prompt = `You are reading the paperwork for a car sale with in-house financing (buy here pay here), for a dealership's records. It may be just the retail installment contract, or a whole deal packet (${pages} page${pages > 1 ? 's' : ''}): contract, credit application, buyer's order, title and odometer forms, a copy of the driver's license, insurance, disclosures. Gather the fields from ALL of it — for example the date of birth and driver's license number are usually on the credit application or the license copy, not on the contract. ${images.length ? `The ${images.length} image(s) are page${images.length > 1 ? 's' : ''} ${imagePages.length ? imagePages.join(', ') : '1'} of ${pages}, in that order.` : ''}${text.trim() ? ` Below is the text layer of ${textPages && textPages < pages ? `the ${textPages} most relevant pages` : 'the pages'}, each marked with its page number; use it to confirm numbers, and trust the images for layout, checked boxes and handwriting.` : ''}
 
 Extract the fields below. Rules:
 - Use only what the contract shows. Never guess: use null for anything not on it.
@@ -221,6 +253,7 @@ Extract the fields below. Rules:
 - Read the Truth-in-Lending box: ANNUAL PERCENTAGE RATE, FINANCE CHARGE, Amount Financed, Total of Payments, Total Sale Price.
 - From the itemization of amount financed: cash price, documentary fee, sales tax, title/license/registration fees, service contract, GAP, other charges, trade-in allowance and payoff, cash down payment, and any deferred (pickup) down payments with their dates.
 - interestMethod: "simple" if it says simple interest / interest computed on the daily unpaid balance; "fixed" if it is a precomputed (add-on / Rule of 78 / precomputed) contract; null if unclear.
+- Do not include Social Security numbers anywhere in the reply.
 - Put anything uncertain or inconsistent in "notes", and set "confidence".
 
 Reply with only this JSON object:

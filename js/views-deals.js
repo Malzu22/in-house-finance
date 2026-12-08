@@ -75,7 +75,7 @@ export function viewDealDesk(el, _id, params) {
         <section class="card">
           <div class="card-head"><h3>Buyer</h3>${autofillToggle()}</div>
           <div class="form-grid">${field('Customer', 'customerId', custId, { options: [['', '+ New customer'], ...customers.map(c => [c.id, custName(c) + (c.phone ? ' · ' + c.phone : '')])], cls: 'span2' })}</div>
-          <div id="newcust" class="form-grid" ${custId ? 'hidden' : ''}>${customerFields(draft.customer || {}, 'c_')}${referencesBlock()}</div>
+          <div id="newcust" class="form-grid" ${custId ? 'hidden' : ''}>${customerFields(draft.customer || {}, 'c_')}${referencesBlock(draft.customer?.references || [])}</div>
         </section>
         <section class="card">
           <div class="card-head"><h3>Vehicle</h3>${autofillToggle()}</div>
@@ -226,6 +226,13 @@ export function viewDealDesk(el, _id, params) {
     if (f.payMode === 'fixed' && !(f.paymentOverride > 0)) return toast('Fix the payment amount first');
     let customer = getCustomer(f.customerId);
     if (!customer) customer = upsert('customers', { ...pick(f, 'c_', CUST_KEYS), references: readRefs(f) });
+    else if (draft.customer) {
+      // Existing customer: fill in anything their file is missing from the uploaded paperwork
+      const fill = {};
+      Object.entries(draft.customer).forEach(([k, val]) => { if (k !== 'references' && val !== '' && val != null && (customer[k] === undefined || customer[k] === '' || customer[k] === null)) fill[k] = val; });
+      if (!(customer.references || []).length && (draft.customer.references || []).length) fill.references = draft.customer.references;
+      if (Object.keys(fill).length) customer = upsert('customers', { id: customer.id, ...fill });
+    }
     let vehicle = getVehicle(f.vehicleId);
     if (!vehicle) vehicle = upsert('vehicles', { vin: (f.v_vin || '').toUpperCase(), stock: f.v_stock, year: f.v_year, make: f.v_make, model: f.v_model, trim: f.v_trim, mileage: f.v_mileage, cost: f.v_cost, color: f.v_color, price: f.cashPrice, status: 'sold', purchasedDate: todayISO() });
     vehicle.status = 'sold'; vehicle.soldDate = f.contractDate;
@@ -251,7 +258,18 @@ export function viewDealDesk(el, _id, params) {
 }
 
 // ---------------- Contract import ----------------
-const num = (v) => (v === null || v === undefined || v === '' || isNaN(+v)) ? null : +v;
+const num = (v) => (v === null || v === undefined || v === '' || isNaN(+String(v).replace(/[$,]/g, ''))) ? null : +String(v).replace(/[$,]/g, '');
+// Any common date form → YYYY-MM-DD (date boxes stay blank otherwise)
+export function isoDate(v) {
+  if (!v) return '';
+  const s = String(v).trim();
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})$/);
+  if (m) { let y = +m[3]; if (y < 100) y += y > 30 ? 1900 : 2000; return `${y}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`; }
+  const d = new Date(s);
+  return isNaN(d) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 // Flat fields from the website's pattern reader → the same shape Claude returns
 function normalizeRegex(d) {
   return {
@@ -283,8 +301,23 @@ function contractChecks(f, deferred) {
     out.push(close(exp, v('amountFinanced'), 1) ? ['ok', `Itemization adds up to the amount financed (${money(exp)})`] : ['warn', `Itemization adds up to ${money(exp)} but the contract says ${money(v('amountFinanced'))} financed — check the fees and down payment`]);
   }
   if (num(f.amountFinanced) && num(f.apr) !== null && num(f.term) && num(f.payment)) {
-    const calc = paymentAmount(v('amountFinanced'), v('apr'), v('term'), f.frequency);
-    out.push(close(calc, v('payment'), 1.5) ? ['ok', `Payment matches the APR and term (${money(calc)})`] : ['warn', `At ${v('apr')}% for ${v('term')} payments the payment would be ${money(calc)}, not ${money(v('payment'))} — check APR, term, frequency and payment`]);
+    // A fixed payment with a smaller (or larger) last payment is normal — check the schedule it makes
+    const rows = amortize(v('amountFinanced'), v('apr'), v('term'), f.frequency, v('payment'));
+    const last = rows.length ? rows[rows.length - 1].payment : 0;
+    const tol = Math.max(2, v('payment') * 0.02);
+    const fin = num(f.finalPayment);
+    const even = paymentAmount(v('amountFinanced'), v('apr'), v('term'), f.frequency);
+    if (fin && Math.abs(fin - v('payment')) > 0.01) {
+      out.push(rows.length === v('term') && close(last, fin, tol)
+        ? ['ok', `${v('term') - 1} payments of ${money(v('payment'))} and a last payment of ${money(fin)} fit the APR`]
+        : ['warn', `At ${v('apr')}%, ${money(v('payment'))} a payment would take ${rows.length} payments with a last one of ${money(last)} — the contract says ${v('term')} payments ending with ${money(fin)}. Check APR, term, frequency and payment`]);
+    } else if (close(even, v('payment'), 1.5)) {
+      out.push(['ok', `Payment matches the APR and term (${money(even)})`]);
+    } else if (rows.length === v('term') && last < v('payment') - 0.01) {
+      out.push(['ok', `Fixed payment of ${money(v('payment'))}: ${v('term') - 1} payments plus a last payment of about ${money(last)}${fin ? '' : ' — enter it as the final payment if the contract shows it'}`]);
+    } else {
+      out.push(['warn', `At ${v('apr')}% for ${v('term')} payments the payment would be ${money(even)}, not ${money(v('payment'))} — check APR, term, frequency and payment`]);
+    }
   }
   if (num(f.totalOfPayments) && num(f.payment) && num(f.term)) {
     const tot = r2(v('payment') * (v('term') - 1) + (num(f.finalPayment) || v('payment')));
@@ -348,7 +381,9 @@ export function viewImport(el) {
 
 function renderReview(res, data, { file, docId, text, source, err }) {
   const b = data.buyer || {}, cb = data.coBuyer || {}, v = data.vehicle || {};
-  const deferred = (Array.isArray(data.deferredDown) ? data.deferredDown : []).filter(x => x && num(x.amount));
+  const deferred = (Array.isArray(data.deferredDown) ? data.deferredDown : []).filter(x => x && num(x.amount)).map(x => ({ date: isoDate(x.date), amount: num(x.amount) }));
+  const refs = (Array.isArray(data.references) ? data.references : []).filter(r => r && r.name);
+  const src = data.sources || {};
   const existingC = db().customers.find(c => b.lastName && c.lastName?.toLowerCase() === String(b.lastName).toLowerCase() && c.firstName?.toLowerCase() === String(b.firstName || '').toLowerCase());
   const vin = String(v.vin || '').toUpperCase().replace(/\s/g, '');
   const existingV = db().vehicles.find(x => vin && x.vin === vin);
@@ -365,8 +400,11 @@ function renderReview(res, data, { file, docId, text, source, err }) {
       <h4>Buyer ${existingC ? badge('Existing customer', 'ok') : ''}</h4>
       ${field('First name', 'firstName', b.firstName || '')}${field('Last name', 'lastName', b.lastName || '')}${field('Mobile phone', 'phone', b.phone || '')}
       ${field('Email', 'email', b.email || '')}${field('Street address', 'address', b.address || '')}${field('City', 'city', b.city || '')}
-      ${field('State', 'state', b.state || 'TX')}${field('ZIP', 'zip', b.zip || '')}${field('Date of birth', 'dob', b.dob || '', { type: 'date' })}
-      ${field("Driver's license #", 'dl', b.dl || '')}${field('Co-buyer', 'coBuyer', cb.name || '')}${field('Co-buyer phone', 'coBuyerPhone', cb.phone || '')}
+      ${field('State', 'state', b.state || 'TX')}${field('ZIP', 'zip', b.zip || '')}${field('Date of birth' + (src.dob ? ` (page ${src.dob})` : ''), 'dob', isoDate(b.dob), { type: 'date' })}
+      ${field("Driver's license #" + (src.dl ? ` (page ${src.dl})` : ''), 'dl', [b.dl, b.dlState].filter(Boolean).join(' ') || '')}${field('Co-buyer', 'coBuyer', cb.name || '')}${field('Co-buyer phone', 'coBuyerPhone', cb.phone || '')}
+      ${field('Employer', 'employer', b.employer || '')}${field('Employer phone', 'employerPhone', b.employerPhone || '')}${field('Gross monthly income', 'income', num(b.monthlyIncome) ?? '', { type: 'number' })}
+      ${field('Time on job', 'timeOnJob', b.timeOnJob || '')}${field('Residence', 'residenceType', ['Rent', 'Own', 'Family', 'Other'].includes(b.residenceType) ? b.residenceType : 'Rent', { options: ['Rent', 'Own', 'Family', 'Other'] })}${field('Rent / mortgage', 'housing', num(b.housingPayment) ?? '', { type: 'number' })}
+      ${refs.length ? `<div class="span-all muted small">References: ${refs.map(r => esc([r.name, r.relation, r.phone].filter(Boolean).join(' · '))).join(' &nbsp;|&nbsp; ')}</div>` : ''}
       <h4>Vehicle ${existingV ? badge('In inventory', 'ok') : ''}</h4>
       ${field('VIN', 'vin', vin, { attrs: 'maxlength="17" style="text-transform:uppercase"' })}${field('Year', 'year', v.year || '')}${field('Make', 'make', v.make || '')}
       ${field('Model', 'model', v.model || '')}${field('Trim', 'trim', v.trim || '')}${field('Color', 'color', v.color || '')}
@@ -376,7 +414,7 @@ function renderReview(res, data, { file, docId, text, source, err }) {
       ${field('Total of payments', 'totalOfPayments', num(data.totalOfPayments) ?? '', { type: 'number' })}${field('Total sale price', 'totalSalePrice', num(data.totalSalePrice) ?? '', { type: 'number' })}${field('Interest method', 'interestMethod', data.interestMethod === 'fixed' ? 'fixed' : 'simple', { options: METHOD_OPTIONS })}
       <h4>Payment schedule</h4>
       ${field('Payment', 'payment', num(data.payment) ?? '', { type: 'number' })}${field('Number of payments', 'term', num(data.term) ?? '', { type: 'number' })}${field('Frequency', 'frequency', freq, { options: freqOptions })}
-      ${field('Final payment (if different)', 'finalPayment', num(data.finalPayment) ?? '', { type: 'number' })}${field('Contract date', 'contractDate', data.contractDate || todayISO(), { type: 'date' })}${field('First payment due', 'firstDue', data.firstDue || '', { type: 'date' })}
+      ${field('Final payment (if different)', 'finalPayment', num(data.finalPayment) ?? '', { type: 'number' })}${field('Contract date', 'contractDate', isoDate(data.contractDate) || todayISO(), { type: 'date' })}${field('First payment due', 'firstDue', isoDate(data.firstDue), { type: 'date' })}
       <h4>Itemization</h4>
       ${field('Cash price', 'cashPrice', num(data.cashPrice) ?? '', { type: 'number' })}${field('Doc fee', 'docFee', num(data.docFee) ?? '', { type: 'number' })}${field('Sales tax', 'salesTax', num(data.salesTax) ?? '', { type: 'number' })}
       ${field('Title, license & registration', 'titleFees', num(data.titleFees) ?? '', { type: 'number' })}${field('Service contract', 'serviceContract', num(data.serviceContract) ?? '', { type: 'number' })}${field('GAP', 'gap', num(data.gap) ?? '', { type: 'number' })}
@@ -401,7 +439,8 @@ function renderReview(res, data, { file, docId, text, source, err }) {
     const taxRate = num(f.salesTax) !== null && taxable > 0 ? Math.round(num(f.salesTax) / taxable * 100000) / 1000 : undefined;
     const draft = {
       docId, customerId: existingC?.id, vehicleId: existingV?.id,
-      customer: { firstName: f.firstName, lastName: f.lastName, phone: f.phone, email: f.email, address: f.address, city: f.city, state: f.state, zip: f.zip, dob: f.dob, dl: f.dl, coBuyer: f.coBuyer, coBuyerPhone: f.coBuyerPhone },
+      customer: { firstName: f.firstName, lastName: f.lastName, phone: f.phone, email: f.email, address: f.address, city: f.city, state: f.state, zip: f.zip, dob: f.dob, dl: f.dl, coBuyer: f.coBuyer, coBuyerPhone: f.coBuyerPhone,
+        employer: f.employer, employerPhone: f.employerPhone, income: f.income, timeOnJob: f.timeOnJob, residenceType: f.residenceType, housing: f.housing, references: refs.map(r => ({ name: r.name, phone: r.phone || '', relation: r.relation || '' })) },
       vehicle: { vin: (f.vin || '').toUpperCase(), year: f.year, make: f.make, model: f.model, trim: f.trim, color: f.color, mileage: f.mileage },
       deal: {
         cashPrice: f.cashPrice, docFee: f.docFee, titleFees: f.titleFees, serviceContract: f.serviceContract, gap: f.gap, otherFees: f.otherFees,
