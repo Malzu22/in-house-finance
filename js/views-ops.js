@@ -255,7 +255,7 @@ function repDeals(el) {
 // ---------------- Settings ----------------
 export function viewSettings(el) {
   const s = db().settings;
-  el.innerHTML = `${pageHead('Settings')}
+  el.innerHTML = `${pageHead('Settings', '<span id="savedind" class="small muted">Changes save automatically</span>')}
   <form id="sf">
     <section class="card"><h3>Dealership</h3><div class="form-grid">
       ${field('Dealership name', 'dealerName', s.dealerName)}${field('Phone', 'dealerPhone', s.dealerPhone)}
@@ -286,7 +286,7 @@ export function viewSettings(el) {
     </section>
     <section class="card"><h3>Staff & security</h3><div class="form-grid three">
       ${field('Staff names (comma separated)', 'staff', s.staff, { placeholder: 'Mohammed, Sara, Ali', cls: 'span2' })}${field('Auto-lock after minutes idle', 'lockMinutes', s.lockMinutes, { type: 'number' })}
-      ${field(s.pinHash ? 'New PIN (leave blank to keep)' : 'App PIN (4–8 digits)', 'newPin', '', { type: 'password', attrs: 'inputmode="numeric" autocomplete="new-password"' })}
+      ${field(s.pinHash ? 'New PIN (leave blank to keep)' : 'App PIN (4–8 digits, saved with the button)', 'newPin', '', { type: 'text', attrs: 'inputmode="numeric" autocomplete="off" data-lpignore="true" style="-webkit-text-security:disc"' })}
       ${s.pinHash ? field('Remove PIN', 'removePin', false, { type: 'checkbox' }) : ''}</div>
       <p class="muted small">With staff names set, each person picks their name when opening the app; payments, reversals and changes are recorded under that name in the audit log. The PIN keeps casual eyes out on a shared computer — it is not bank-grade security, because the data itself lives in this browser.</p></section>
     <div class="row-gap"><button class="btn primary">Save settings</button></div>
@@ -304,23 +304,42 @@ export function viewSettings(el) {
     <p class="muted">${syncOn() ? 'Export a backup now and then as an extra copy. Importing a backup replaces the shared data for everyone.' : 'Everything is stored in this browser on this computer. Export a backup regularly, and import it on another device to move your data.'}</p>
     <div class="row-gap"><button class="btn" id="exp">Export backup</button><label class="btn">Import backup<input type="file" id="imp" accept="application/json" hidden></label><button class="btn" id="demo">Load sample data</button><button class="btn" id="undemo">Remove sample data</button><button class="btn danger" id="reset">Erase all data</button></div>
   </section>`;
-  $('#sf', el).onsubmit = async (e) => {
-    e.preventDefault();
-    const f = formData(e.target);
+  // Settings save by themselves as you type; the button also saves (and sets a new PIN)
+  const persist = async ({ explicit = false } = {}) => {
+    const f = formData($('#sf', el));
     const st = db().settings;
     Object.keys(DEFAULT_SETTINGS).forEach(k => { if (k in f) st[k] = f[k]; });
     st.lateReminderDays = String(f.lateReminderDays).split(/[,\s]+/).map(Number).filter(n => n > 0);
     st.templates = { upcoming: f.tpl_upcoming, due: f.tpl_due, late: f.tpl_late, insurance: f.tpl_insurance };
     st.templatesEs = { upcoming: f.es_upcoming, due: f.es_due, late: f.es_late, insurance: f.es_insurance };
-    if (f.removePin) st.pinHash = '';
-    else if (f.newPin) {
-      if (!/^\d{4,8}$/.test(f.newPin)) return toast('PIN must be 4 to 8 digits');
-      st.pinHash = await hashPin(f.newPin);
-      try { sessionStorage.setItem('ihf.unlocked', '1'); } catch { /* ignore */ }
+    let pinMsg = '';
+    if (explicit) {
+      if (f.removePin) st.pinHash = '';
+      else if (f.newPin) {
+        if (!/^\d{4,8}$/.test(f.newPin)) pinMsg = 'PIN not changed — it must be 4 to 8 digits';
+        else {
+          st.pinHash = await hashPin(f.newPin);
+          try { sessionStorage.setItem('ihf.unlocked', '1'); } catch { /* ignore */ }
+        }
+      }
+      audit('settings', 'Settings saved');
     }
-    audit('settings', 'Settings saved');
-    save(); toast('Settings saved'); render();
+    save();
+    const nm = $('#dealer-name'); if (nm) nm.textContent = st.dealerName;
+    const ind = $('#savedind', el); if (ind) { ind.textContent = 'All changes saved ✓'; ind.className = 'small pos'; }
+    if (explicit) { toast(pinMsg || 'Settings saved'); if (!pinMsg) render(); }
   };
+  let autoT;
+  const pending = () => { const ind = $('#savedind', el); if (ind) { ind.textContent = 'Saving…'; ind.className = 'small muted'; } };
+  $('#sf', el).addEventListener('input', (e) => {
+    if (['newPin', 'removePin'].includes(e.target.name)) return;
+    pending(); clearTimeout(autoT); autoT = setTimeout(() => persist(), 700);
+  });
+  $('#sf', el).addEventListener('change', (e) => {
+    if (['newPin', 'removePin'].includes(e.target.name)) return;
+    clearTimeout(autoT); persist();
+  });
+  $('#sf', el).onsubmit = async (e) => { e.preventDefault(); clearTimeout(autoT); await persist({ explicit: true }); };
   $('#test', el).onclick = async () => {
     const url = $('[name=webhookUrl]', el).value.trim();
     if (!url) return toast('Paste a webhook URL first');

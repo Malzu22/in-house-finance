@@ -112,7 +112,7 @@ function startSync() {
     unsubs.push(store.doc('meta/' + id).onSnapshot((snap) => {
       if (!ready && snap.metadata.fromCache) return;
       const state = db();
-      if (snap.exists) {
+      if (snap.exists && !(ready && snap.metadata.hasPendingWrites)) {
         const data = clone(snap.data());
         if (id === 'settings') state.settings = { ...state.settings, ...data };
         else Object.keys(data).forEach(k => { state.counters[k] = Math.max(state.counters[k] || 0, +data[k] || 0); });
@@ -182,3 +182,6 @@ async function pushNow() {
   if (pushAgain) { pushAgain = false; schedulePush(); }
 }
 window.addEventListener('online', () => { if (store) schedulePush(); });
+// Save right away when the page is being hidden or closed, so nothing waits in the queue
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && store) { clearTimeout(pushTimer); pushNow(); } });
+window.addEventListener('pagehide', () => { if (store) { clearTimeout(pushTimer); pushNow(); } });
