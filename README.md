@@ -8,7 +8,7 @@ Built after reviewing the leading BHPH systems (DealerCenter, Frazer, Wayne Reav
 
 **Deal desk**
 - Cash price, doc fee, sales tax (Texas 6.25% default), title/license, service contract, GAP, trade allowance and payoff
-- Weekly, bi-weekly, semi-monthly or monthly terms; solve term from a target payment
+- Weekly, bi-weekly, semi-monthly or monthly terms; or set a fixed payment and the number of payments is worked out
 - Pickup (deferred down) payments
 - Truth-in-Lending box (APR, finance charge, amount financed, total of payments, total sale price)
 - Payment-to-income check, front-end gross, advance vs. cost
@@ -19,7 +19,7 @@ Built after reviewing the leading BHPH systems (DealerCenter, Frazer, Wayne Reav
 - Review, then the customer file and account are created and the PDF is attached
 
 **Loan servicing**
-- Daily simple-interest accrual; payments applied to fees → interest → principal
+- Daily simple-interest accrual; payments cover the installments due first (interest → principal), then late fees
 - Past due amount, days late, next due, payoff by any date with per diem
 - Automatic late fees (grace days, % of installment, min/max), fee waivers
 - Payment reversal / NSF with fee, manual fees and principal adjustments
