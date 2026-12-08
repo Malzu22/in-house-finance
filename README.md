@@ -80,3 +80,13 @@ Data is stored in the browser (localStorage + IndexedDB for documents) on the de
 ## Compliance
 
 Defaults (tax rate, late fees, grace period) are starting points. Confirm them against your state's rules (Texas Finance Code ch. 348 for Texas motor vehicle installment sales) and your contract forms.
+
+## Cloud sync (Firebase)
+
+With Firebase set up, every computer, phone and staff login sees the same accounts, and changes appear live.
+
+1. In the Firebase console: create a project, enable **Authentication → Email/Password**, add each person under **Users**, add your site under **Authentication → Settings → Authorized domains**, and create a **Firestore Database** (production mode).
+2. Put your web app's `firebaseConfig` in `js/firebase-config.js`.
+3. Put the staff emails in `firestore.rules` and publish them in **Firestore → Rules**.
+
+The first time a browser that already has data signs in, it asks before uploading that data. Uploaded document files stay on the computer they were added on.

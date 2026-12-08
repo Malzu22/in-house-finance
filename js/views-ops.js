@@ -2,6 +2,7 @@ import { db, save, getCustomer, getVehicle, replaceAll, resetAll, allDocs, putDo
 import { todayISO, addDays, daysBetween, fmtMoney as money, fmtDate, BUCKETS, scheduledBetween, r2, FREQUENCIES } from './finance.js';
 import { esc, $, $$, field, formData, toast, downloadFile, toCSV, bucketBadge, badge, printHTML } from './ui.js';
 import { go, render, pageHead, empty, custName, acct, kpi, paymentModal, noteModal, promiseModal, letterhead } from './app.js';
+import { cloudEnabled, cloudEmail, cloudStatus, signOut } from './cloud.js';
 import { buildQueue, smsLink, mailLink, logSent, sendWebhook, vehicleName, fillTemplate } from './reminders.js';
 
 // ---------------- Collections ----------------
@@ -284,8 +285,14 @@ export function viewSettings(el) {
       <p class="muted small">With staff names set, each person picks their name when opening the app; payments, reversals and changes are recorded under that name in the audit log. The PIN keeps casual eyes out on a shared computer — it is not bank-grade security, because the data itself lives in this browser.</p></section>
     <div class="row-gap"><button class="btn primary">Save settings</button></div>
   </form>
+  <section class="card mt"><h3>Cloud sync</h3>
+    ${cloudEnabled() ? `<p>Signed in as <b>${esc(cloudEmail() || '—')}</b> · status: ${esc(cloudStatus())}</p>
+      <p class="muted small">Accounts, customers, vehicles, payments and settings are saved to your Firebase database and shared with every signed-in staff login. Uploaded document files stay on the computer they were added on.</p>
+      <div class="row-gap"><button class="btn" id="signout">Sign out</button></div>`
+    : `<p class="muted small">Not set up — data is saved only in this browser. Add your Firebase project settings to <code>js/firebase-config.js</code> to share the same data across computers, phones and staff.</p>`}
+  </section>
   <section class="card mt"><h3>Data</h3>
-    <p class="muted">Everything is stored in this browser on this computer. Export a backup regularly, and import it on another device to move your data.</p>
+    <p class="muted">${cloudEnabled() ? 'Export a backup now and then as an extra copy. Importing a backup replaces the shared data for everyone.' : 'Everything is stored in this browser on this computer. Export a backup regularly, and import it on another device to move your data.'}</p>
     <div class="row-gap"><button class="btn" id="exp">Export backup</button><label class="btn">Import backup<input type="file" id="imp" accept="application/json" hidden></label><button class="btn" id="demo">Load sample data</button><button class="btn" id="undemo">Remove sample data</button><button class="btn danger" id="reset">Erase all data</button></div>
   </section>`;
   $('#sf', el).onsubmit = async (e) => {
@@ -328,8 +335,9 @@ export function viewSettings(el) {
     } catch (err) { toast('Could not import: ' + err.message); }
   };
   $('#demo', el).onclick = async () => { const m = await import('./demo.js'); m.loadDemo(); toast('Sample data added'); go('dashboard'); };
+  $('#signout', el)?.addEventListener('click', async () => { await signOut(); });
   $('#undemo', el).onclick = async () => { if (!confirm('Remove the sample customers, vehicles and accounts? Your own records stay.')) return; const m = await import('./demo.js'); m.removeDemo(); toast('Sample data removed'); go('dashboard'); };
-  $('#reset', el).onclick = () => { if (confirm('Erase ALL customers, accounts and payments in this browser? Export a backup first.') && prompt('Type ERASE to confirm') === 'ERASE') { resetAll(); toast('All data erased'); go('dashboard'); } };
+  $('#reset', el).onclick = () => { if (confirm(cloudEnabled() ? 'Erase ALL customers, accounts and payments FOR EVERYONE (cloud sync is on)? Export a backup first.' : 'Erase ALL customers, accounts and payments in this browser? Export a backup first.') && prompt('Type ERASE to confirm') === 'ERASE') { resetAll(); toast('All data erased'); go('dashboard'); } };
 }
 
 // ---------------- Repos & charge-offs ----------------

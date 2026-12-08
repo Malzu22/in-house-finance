@@ -1,5 +1,5 @@
 // Builds today's reminder queue from account status and sends via SMS/email links or a webhook.
-import { db, save, getCustomer, getVehicle, audit } from './store.js';
+import { db, save, getCustomer, getVehicle, audit, uid } from './store.js';
 import { serviceAccount, todayISO, daysBetween, addDays, fmtMoney, fmtDate } from './finance.js';
 
 export function vehicleName(v) { return v ? [v.year, v.make, v.model].filter(Boolean).join(' ') : 'vehicle'; }
@@ -66,7 +66,7 @@ export function mailLink(email, subject, msg) {
 export function logSent(item, channel) {
   const state = db();
   audit('reminder', `${item.type} by ${channel}`, item.dealId);
-  state.reminderLog.push({ key: item.key, type: item.type, dealId: item.dealId, channel, date: new Date().toISOString(), message: item.message });
+  state.reminderLog.push({ id: uid('rl'), key: item.key, type: item.type, dealId: item.dealId, channel, date: new Date().toISOString(), message: item.message });
   const d = state.deals.find(x => x.id === item.dealId);
   if (d) (d.notes = d.notes || []).push({ id: Math.random().toString(36).slice(2), date: new Date().toISOString(), type: 'reminder', text: `${item.type} reminder sent by ${channel}: ${item.message}` });
   save();

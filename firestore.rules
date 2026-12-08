@@ -1,0 +1,18 @@
+rules_version = '2';
+// Only the logins listed here can read or change the dealership's data.
+// To add a staff member: create their login in Firebase Authentication, add their email
+// (lowercase) to the list below, and publish the rules again.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isStaff() {
+      return request.auth != null
+        && request.auth.token.email != null
+        && request.auth.token.email.lower() in [
+          'OWNER_EMAIL_HERE'
+        ];
+    }
+    match /dealers/{dealer}/{document=**} {
+      allow read, write: if isStaff();
+    }
+  }
+}

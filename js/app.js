@@ -1,4 +1,5 @@
 import { db, save, getCustomer, getVehicle, getDeal, uid, nextNumber, putDoc, getDoc, deleteDoc, audit, currentUser, hashPin } from './store.js';
+import { initCloud, cloudEnabled } from './cloud.js';
 import { editTermsModal, deferModal, dueDateModal, repoModal, chargeOffModal, pickupPayModal, printPaidInFull, printCoupons, printBillOfSale } from './servicing.js';
 import { serviceAccount, todayISO, addDays, daysBetween, fmtMoney, fmtDate, BUCKETS, FREQUENCIES, scheduledBetween, r2 } from './finance.js';
 import { esc, $, $$, modal, closeModal, toast, field, formData, printHTML, statusBadge, bucketBadge, badge } from './ui.js';
@@ -296,7 +297,7 @@ function viewAccount(el, id, params) {
       onMount: m => $('#ok', m).onclick = () => { const f = formData($('#f', m)); if (!f.amount) return; (d.deferred = d.deferred || []).push({ id: uid('df'), date: f.date, amount: f.amount, paidDate: null }); save(); closeModal(); render(); },
     });
   } else if (tab === 'docs') {
-    tabEl.innerHTML = `<div class="dropzone" id="dz"><p><strong>Drop files here</strong> or <label class="link">browse<input type="file" id="file" multiple hidden></label></p><p class="muted small">Contract, title, ID, proof of income, insurance card, photos</p></div><div id="doclist" class="doclist"></div>`;
+    tabEl.innerHTML = `<div class="dropzone" id="dz"><p><strong>Drop files here</strong> or <label class="link">browse<input type="file" id="file" multiple hidden></label></p><p class="muted small">Contract, title, ID, proof of income, insurance card, photos${cloudEnabled() ? ' — files are kept on this computer only' : ''}</p></div><div id="doclist" class="doclist"></div>`;
     drawDocs(d, $('#doclist', tabEl));
     const add = async (files) => {
       for (const f of files) {
@@ -638,5 +639,23 @@ $('#lock-btn')?.addEventListener('click', lockNow);
 render();
 lockScreen();
 resetIdle();
+
+// Cloud sync: refresh the screen when someone else changes data, but never while you're typing or in a form
+let remoteTimer;
+function remoteRender() {
+  clearTimeout(remoteTimer);
+  const busy = document.querySelector('.modal-backdrop, .lock') || (document.activeElement && document.activeElement.closest('#main') && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName));
+  if (busy) { remoteTimer = setTimeout(remoteRender, 2000); return; }
+  invalidate(); render();
+}
+const chip = $('#cloud-chip');
+window.addEventListener('ihf-cloud', (e) => {
+  if (!chip) return;
+  const map = { connecting: ['Connecting…', ''], syncing: ['Syncing…', ''], saving: ['Saving…', ''], synced: ['Synced', 'ok'], offline: ['Offline — will sync', 'warn'], error: ['Sync problem', 'bad'], 'signed-out': ['Signed out', 'warn'] };
+  const [label, kind] = map[e.detail] || ['', ''];
+  chip.textContent = label; chip.className = 'badge sync-chip ' + kind; chip.hidden = !label;
+});
+window.addEventListener('offline', () => window.dispatchEvent(new CustomEvent('ihf-cloud', { detail: 'offline' })));
+if (cloudEnabled()) initCloud({ onChange: remoteRender });
 autoSend().then(n => { if (n) { toast(`${n} reminders sent automatically`); render(); } });
 setInterval(() => autoSend().then(n => n && render()), 60 * 60 * 1000);

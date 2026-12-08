@@ -77,19 +77,28 @@ function load() {
   }
 }
 
-export function save() {
+// Cloud sync (cloud.js) registers a hook so every save is also sent to Firebase.
+let pushHook = null;
+export const setPushHook = (fn) => { pushHook = fn; };
+export function saveLocal() {
   try { localStorage.setItem(KEY, JSON.stringify(state)); }
   catch (e) { alertStorage(e); }
+}
+export function save() {
+  saveLocal();
   listeners.forEach(fn => fn(state));
+  if (pushHook) pushHook();
 }
 function alertStorage(e) { console.error(e); window.dispatchEvent(new CustomEvent('ihf-toast', { detail: 'Storage is full — export a backup.' })); }
 
 export const db = () => state;
 
 // ---- Who is using the app (picked on the lock screen) & audit trail ----
-export const currentUser = () => { try { return sessionStorage.getItem('ihf.user') || ''; } catch { return ''; } };
+let cloudUser = '';
+export const setCloudUser = (email) => { cloudUser = email || ''; };
+export const currentUser = () => { try { return sessionStorage.getItem('ihf.user') || cloudUser; } catch { return cloudUser; } };
 export function audit(action, detail = '', dealId = null) {
-  (state.audit = state.audit || []).push({ at: new Date().toISOString(), user: currentUser(), action, detail, dealId });
+  (state.audit = state.audit || []).push({ id: uid('au'), at: new Date().toISOString(), user: currentUser(), action, detail, dealId });
   if (state.audit.length > 5000) state.audit = state.audit.slice(-5000);
 }
 export async function hashPin(pin) {
