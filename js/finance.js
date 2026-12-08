@@ -143,7 +143,8 @@ export function scheduleFor(deal) {
  */
 export function serviceAccount(deal, settings, asOf = todayISO()) {
   const sched = scheduleFor(deal);
-  const daily = (deal.apr || 0) / 100 / 365;
+  const fixed = deal.interestMethod === 'fixed';
+  const daily = fixed ? 0 : (deal.apr || 0) / 100 / 365;
   const grace = +settings.graceDays || 0;
   const waived = new Set(deal.waivedFees || []);
 
@@ -164,6 +165,8 @@ export function serviceAccount(deal, settings, asOf = todayISO()) {
   sched.forEach((s, idx) => {
     const check = addDays(s.due, grace + 1);
     if (check <= asOf) events.push({ date: check, kind: 'late', order: 0, idx });
+    // Fixed-payment (precomputed) contracts earn each installment's scheduled interest on its due date
+    if (fixed && s.due <= asOf) events.push({ date: s.due, kind: 'earn', order: -1, idx });
   });
   events.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.order - b.order);
 
@@ -177,7 +180,9 @@ export function serviceAccount(deal, settings, asOf = todayISO()) {
   let paidOffDate = null;
   for (const ev of events) {
     accrueTo(ev.date);
-    if (ev.kind === 'late') {
+    if (ev.kind === 'earn') {
+      if (!paidOffDate && principal > 0.004) interestOwed = r2(interestOwed + sched[ev.idx].interest);
+    } else if (ev.kind === 'late') {
       if (paidOffDate) continue;
       const s = sched[ev.idx];
       if (paidToInstallments + 0.005 < s.cumulative && !waived.has(ev.idx)) {
@@ -202,7 +207,7 @@ export function serviceAccount(deal, settings, asOf = todayISO()) {
       totalFeesPaid = r2(totalFeesPaid + toFees); totalInterestPaid = r2(totalInterestPaid + toInt); totalPrincipalPaid = r2(totalPrincipalPaid + toPrin);
       paidToInstallments = r2(paidToInstallments + (ev.p.amount - toFees));
       allocations[ev.p.id] = { fees: r2(toFees), interest: r2(toInt), principal: r2(toPrin), overpay: r2(overpay), balanceAfter: principal };
-      if (principal <= 0.004 && !paidOffDate) paidOffDate = ev.date;
+      if (principal <= 0.004 && interestOwed <= 0.004 && !paidOffDate) paidOffDate = ev.date;
     }
   }
   accrueTo(asOf);

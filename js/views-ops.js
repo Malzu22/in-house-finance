@@ -241,7 +241,9 @@ export function viewSettings(el) {
     <section class="card"><h3>Deal defaults</h3><div class="form-grid three">
       ${field('Sales tax %', 'taxRate', s.taxRate, { type: 'number' })}${field('Doc fee', 'docFee', s.docFee, { type: 'number' })}${field('Title, license & registration', 'titleFees', s.titleFees, { type: 'number' })}
       ${field('Default APR %', 'defaultApr', s.defaultApr, { type: 'number' })}${field('Default number of payments', 'defaultTerm', s.defaultTerm, { type: 'number' })}${field('Default frequency', 'defaultFrequency', s.defaultFrequency, { options: Object.entries(FREQUENCIES).map(([k, v]) => [k, v.label]) })}
-      ${field('Max payment-to-income %', 'maxPti', s.maxPti, { type: 'number' })}</div>
+      ${field('Max payment-to-income %', 'maxPti', s.maxPti, { type: 'number' })}${field('Default interest method', 'defaultInterestMethod', s.defaultInterestMethod || 'simple', { options: [['simple', 'Simple interest (daily)'], ['fixed', 'Fixed payment (precomputed)']] })}
+      ${field('Auto-fill VIN and address automatically', 'autoFill', s.autoFill !== false, { type: 'checkbox' })}</div>
+      <p class="muted small"><b>Simple interest:</b> interest is charged daily on the balance, so paying early saves interest and paying late costs more. <b>Fixed payment:</b> each payment's interest is set by the schedule, so the payment and the split never change no matter what day it's paid (late fees still apply); an early payoff only owes interest already earned.</p>
       <p class="muted small">Confirm your rates, fees and late charges against Texas Finance Code ch. 348 (or your state's rules) and your contract forms.</p></section>
     <section class="card"><h3>Late fees</h3><div class="form-grid three">
       ${field('Grace period (days)', 'graceDays', s.graceDays, { type: 'number' })}${field('Late fee % of installment', 'lateFeePct', s.lateFeePct, { type: 'number' })}${field('Minimum late fee $', 'lateFeeMin', s.lateFeeMin, { type: 'number' })}

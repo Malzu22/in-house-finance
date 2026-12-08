@@ -61,7 +61,7 @@ export function loadDemo() {
       id: uid('d'), number: ++state.counters.deal, customerId: cust.id, vehicleId: v.id, contractDate, firstDue, frequency, term,
       apr: input.apr, payment: calc.payment, amountFinanced: calc.amountFinanced, cashPrice: v.price, docFee: s.docFee, titleFees: s.titleFees,
       salesTax: calc.salesTax, cashDown: input.cashDown, serviceContract: 0, gap: 0, otherFees: 0, tradeAllowance: 0, tradePayoff: 0,
-      totalOfPayments: calc.totalOfPayments, financeCharge: calc.financeCharge, status: 'active', payments: [], adjustments: [], waivedFees: [],
+      totalOfPayments: calc.totalOfPayments, financeCharge: calc.financeCharge, status: 'active', interestMethod: i % 3 === 2 ? 'fixed' : 'simple', payments: [], adjustments: [], waivedFees: [],
       notes: [], promises: [], deferred: [], docIds: [],
       gps: { device: i % 2 ? 'GPS-' + (7000 + i) : '', provider: i % 2 ? 'PassTime' : '', starterInterrupt: i % 2 === 1 },
       insurance: { carrier: ['Progressive', 'GEICO', 'State Farm', 'Allstate'][i % 4], policy: 'POL' + (88000 + i), expires: addDays(today, [120, 9, 200, -5, 60, 300, 40, 170][i]), lienholderListed: i !== 4 },

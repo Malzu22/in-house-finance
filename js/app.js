@@ -230,6 +230,7 @@ function viewAccount(el, id, params) {
           <dt>Contract date</dt><dd>${fmtDate(d.contractDate)}</dd>
           <dt>Amount financed</dt><dd>${money(d.amountFinanced)}</dd>
           <dt>APR</dt><dd>${d.apr}%</dd>
+          <dt>Interest</dt><dd>${d.interestMethod === 'fixed' ? 'Fixed payment' : 'Simple, daily'}</dd>
           <dt>Payment</dt><dd>${money(d.payment)} ${esc(FREQUENCIES[d.frequency]?.label || '')}</dd>
           <dt>Term</dt><dd>${d.term} payments</dd>
           <dt>First due</dt><dd>${fmtDate(d.firstDue)}</dd>
@@ -265,7 +266,7 @@ function viewAccount(el, id, params) {
   } else if (tab === 'schedule') {
     tabEl.innerHTML = `<div class="table-wrap"><table class="tbl"><thead><tr><th>#</th><th>Due</th><th class="num">Payment</th><th class="num">Interest*</th><th class="num">Principal*</th><th class="num">Balance*</th><th>Status</th></tr></thead><tbody>
       ${s.schedule.map((x, i) => { const paid = i < s.paymentsMade; const due = x.due <= todayISO(); return `<tr><td>${x.n}</td><td>${fmtDate(x.due)}</td><td class="num">${money(x.payment)}</td><td class="num">${money(x.interest)}</td><td class="num">${money(x.principal)}</td><td class="num">${money(x.balance)}</td><td>${paid ? badge('Paid', 'ok') : due ? badge('Past due', 'bad') : ''}</td></tr>`; }).join('')}
-      </tbody></table></div><p class="muted small">*Original schedule. Interest is charged daily on the actual balance, so early or late payments change the split.</p>`;
+      </tbody></table></div><p class="muted small">${d.interestMethod === 'fixed' ? 'Fixed-payment contract: each payment is split exactly as shown, whatever day it is paid.' : '*Original schedule. Interest is charged daily on the actual balance, so early or late payments change the split.'}</p>`;
   } else if (tab === 'notes') {
     const notes = [...(d.notes || [])].sort((a, b) => b.date.localeCompare(a.date));
     const proms = [...(d.promises || [])].sort((a, b) => b.date.localeCompare(a.date));
@@ -491,8 +492,8 @@ function payoffModal(d) {
   const draw = (m) => {
     const on = $('[name=asOf]', m).value || todayISO();
     const s = acct(d, on);
-    const perDiem = r2(s.principal * d.apr / 100 / 365);
-    $('#po', m).innerHTML = `<dl class="dl big"><dt>Principal</dt><dd>${money(s.principal)}</dd><dt>Interest to ${fmtDate(on)}</dt><dd>${money(s.interestOwed)}</dd><dt>Fees</dt><dd>${money(s.feesOwed)}</dd><dt><strong>Payoff</strong></dt><dd><strong>${money(s.payoff)}</strong></dd><dt>Per diem</dt><dd>${money(perDiem)}/day</dd></dl>`;
+    const perDiem = d.interestMethod === 'fixed' ? 0 : r2(s.principal * d.apr / 100 / 365);
+    $('#po', m).innerHTML = `<dl class="dl big"><dt>Principal</dt><dd>${money(s.principal)}</dd><dt>Interest to ${fmtDate(on)}</dt><dd>${money(s.interestOwed)}</dd><dt>Fees</dt><dd>${money(s.feesOwed)}</dd><dt><strong>Payoff</strong></dt><dd><strong>${money(s.payoff)}</strong></dd><dt>Per diem</dt><dd>${d.interestMethod === 'fixed' ? 'None — good until next due date' : money(perDiem) + '/day'}</dd></dl>`;
     return { s, on, perDiem };
   };
   modal('Payoff quote', `<form class="form-grid">${field('Payoff date', 'asOf', addDays(todayISO(), 0), { type: 'date' })}</form><div id="po"></div>`, {
@@ -539,7 +540,7 @@ function printPayoff(d, s, on, perDiem) {
     <h3>Payoff letter — Account #${d.number}</h3><p>Vehicle: ${esc(vehicleName(v))}, VIN ${esc(v.vin || '')}</p>
     <p>The amount required to pay this account in full on <strong>${fmtDate(on)}</strong> is <strong>${money(s.payoff)}</strong>.</p>
     <dl class="dl"><dt>Principal</dt><dd>${money(s.principal)}</dd><dt>Interest</dt><dd>${money(s.interestOwed)}</dd><dt>Fees</dt><dd>${money(s.feesOwed)}</dd></dl>
-    <p>If payment is received after that date, add ${money(perDiem)} per day. Funds must be certified. The lien will be released and title mailed once payment clears.</p>
+    <p>${perDiem ? `If payment is received after that date, add ${money(perDiem)} per day.` : 'This amount is good until the next scheduled due date.'} Funds must be certified. The lien will be released and title mailed once payment clears.</p>
     <p class="sig">____________________<br>${esc(db().settings.dealerName)}</p></div>`);
 }
 export function printTIL(d) {

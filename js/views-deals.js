@@ -4,6 +4,9 @@ import { esc, $, $$, field, formData, toast, modal, closeModal } from './ui.js';
 import { go, render, pageHead, empty, custName, acct, kpi, printTIL } from './app.js';
 import { vehicleName } from './reminders.js';
 import { pdfText, extractContract } from './contract-import.js';
+import { autofillToggle, wireVin, wireAddress } from './autofill.js';
+
+export const METHOD_OPTIONS = [['simple', 'Simple interest (daily)'], ['fixed', 'Fixed payment (precomputed)']];
 
 const freqOptions = Object.entries(FREQUENCIES).map(([k, v]) => [k, v.label]);
 const STATES = 'TX AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN UT VT VA WA WV WI WY DC'.split(' ');
@@ -59,6 +62,7 @@ export function viewDealDesk(el, _id, params) {
     serviceContract: dv.serviceContract ?? 0, gap: dv.gap ?? 0, otherFees: dv.otherFees ?? 0, tradeAllowance: dv.tradeAllowance ?? 0, tradePayoff: dv.tradePayoff ?? 0,
     cashDown: dv.cashDown ?? '', apr: dv.apr ?? settings.defaultApr, term: dv.term ?? settings.defaultTerm, frequency: dv.frequency ?? settings.defaultFrequency,
     contractDate: dv.contractDate ?? todayISO(), firstDue: dv.firstDue ?? '',
+    interestMethod: dv.interestMethod ?? settings.defaultInterestMethod ?? 'simple',
   };
 
   el.innerHTML = `
@@ -66,16 +70,16 @@ export function viewDealDesk(el, _id, params) {
     <form id="deal" class="desk" autocomplete="off">
       <div class="desk-main">
         <section class="card">
-          <h3>Buyer</h3>
+          <div class="card-head"><h3>Buyer</h3>${autofillToggle()}</div>
           <div class="form-grid">${field('Customer', 'customerId', custId, { options: [['', '+ New customer'], ...customers.map(c => [c.id, custName(c) + (c.phone ? ' · ' + c.phone : '')])], cls: 'span2' })}</div>
           <div id="newcust" class="form-grid" ${custId ? 'hidden' : ''}>${customerFields(draft.customer || {}, 'c_')}${referencesBlock()}</div>
         </section>
         <section class="card">
-          <h3>Vehicle</h3>
+          <div class="card-head"><h3>Vehicle</h3>${autofillToggle()}</div>
           <div class="form-grid">${field('Vehicle', 'vehicleId', vehId, { options: [['', '+ Add vehicle'], ...avail.map(v => [v.id, `${vehicleName(v)} · ${v.stock || ''} · ${money(v.price)}`])], cls: 'span2' })}</div>
           <div id="newveh" class="form-grid" ${vehId ? 'hidden' : ''}>
             ${field('VIN', 'v_vin', draft.vehicle?.vin || '', { attrs: 'maxlength="17" style="text-transform:uppercase"' })}${field('Stock #', 'v_stock', draft.vehicle?.stock || '')}
-            ${field('Year', 'v_year', draft.vehicle?.year || '')}${field('Make', 'v_make', draft.vehicle?.make || '')}${field('Model', 'v_model', draft.vehicle?.model || '')}${field('Mileage', 'v_mileage', draft.vehicle?.mileage || '', { type: 'number' })}
+            ${field('Year', 'v_year', draft.vehicle?.year || '')}${field('Make', 'v_make', draft.vehicle?.make || '')}${field('Model', 'v_model', draft.vehicle?.model || '')}${field('Trim', 'v_trim', draft.vehicle?.trim || '')}${field('Mileage', 'v_mileage', draft.vehicle?.mileage || '', { type: 'number' })}
             ${field('Cost', 'v_cost', draft.vehicle?.cost || '', { type: 'number' })}${field('Color', 'v_color', draft.vehicle?.color || '')}
           </div>
         </section>
@@ -92,9 +96,10 @@ export function viewDealDesk(el, _id, params) {
           <div class="form-grid three">
             ${field('Cash down today', 'cashDown', D.cashDown, { type: 'number' })}${field('APR %', 'apr', D.apr, { type: 'number' })}${field('Frequency', 'frequency', D.frequency, { options: freqOptions })}
             ${field('Number of payments', 'term', D.term, { type: 'number' })}${field('Contract date', 'contractDate', D.contractDate, { type: 'date' })}${field('First payment due', 'firstDue', D.firstDue, { type: 'date' })}
-            ${field('Payment override (from contract)', 'paymentOverride', dv.payment || '', { type: 'number', placeholder: 'Leave blank to calculate' })}
-            ${field('Target payment → solve term', 'target', '', { type: 'number', placeholder: 'e.g. 125' })}
-            <div class="field"><label>&nbsp;</label><button type="button" class="btn" id="solve">Solve term</button></div>
+            ${field('Interest method', 'interestMethod', D.interestMethod, { options: METHOD_OPTIONS })}
+            ${field('Payment setup', 'payMode', 'term', { options: [['term', 'Choose number of payments'], ['fixed', 'Choose a fixed payment amount']] })}
+            ${field('Fixed payment amount', 'fixedPayment', '', { type: 'number', placeholder: 'e.g. 125', cls: 'fixed-only' })}
+            ${field('Payment override (from contract)', 'paymentOverride', dv.payment || '', { type: 'number', placeholder: 'Leave blank to calculate', cls: 'term-only' })}
           </div>
           <div class="pickups"><label>Pickup (deferred down) payments</label><div id="pk"></div><button type="button" class="link" id="addpk">+ Add pickup payment</button></div>
         </section>
@@ -133,11 +138,28 @@ export function viewDealDesk(el, _id, params) {
     const f = formData(form);
     if (!f.firstDue) f.firstDue = firstDueDefault(f);
     const deferredDown = pickups.reduce((a, p) => a + (+p.amount || 0), 0);
+    const fixedMode = f.payMode === 'fixed';
+    $$('.fixed-only', el).forEach(x => { x.hidden = !fixedMode; });
+    $$('.term-only', el).forEach(x => { x.hidden = fixedMode; });
+    const termEl = $('[name=term]', el);
+    termEl.readOnly = fixedMode;
+    let termWarn = '';
+    if (fixedMode) {
+      f.paymentOverride = '';
+      const base = deskDeal({ ...f, deferredDown });
+      if (f.fixedPayment > 0) {
+        const n = termForPayment(base.amountFinanced, f.apr, f.fixedPayment, f.frequency);
+        if (!isFinite(n)) termWarn = 'That payment does not even cover the interest — raise it.';
+        else if (n > 520) termWarn = `That payment takes ${n} payments — too long.`;
+        else { f.term = n; termEl.value = n; f.paymentOverride = r2(f.fixedPayment); }
+      } else termWarn = 'Enter the fixed payment amount.';
+    }
     const r = deskDeal({ ...f, deferredDown });
-    let payment = r.payment, totalOfPayments = r.totalOfPayments, financeCharge = r.financeCharge;
+    let payment = r.payment, totalOfPayments = r.totalOfPayments, financeCharge = r.financeCharge, lastPayment = r.lastPayment;
     if (f.paymentOverride > 0) {
       payment = r2(f.paymentOverride);
       const rows = amortize(r.amountFinanced, f.apr, f.term, f.frequency, payment);
+      lastPayment = rows.length ? rows[rows.length - 1].payment : payment;
       totalOfPayments = r2(rows.reduce((a, x) => a + x.payment, 0));
       financeCharge = r2(totalOfPayments - r.amountFinanced);
     }
@@ -154,7 +176,8 @@ export function viewDealDesk(el, _id, params) {
     last = { f, r: { ...r, payment, totalOfPayments, financeCharge, totalSalePrice: r2(totalOfPayments + r.totalDown) }, deferredDown };
     $('#summary', el).innerHTML = `
       <h3>Deal summary</h3>
-      <div class="pay-hero"><span>${esc(FREQUENCIES[f.frequency].label)} payment</span><b>${money(payment)}</b><small>${f.term} payments · ${fmtDate(f.firstDue)} → ${fmtDate(lastDue)}</small></div>
+      <div class="pay-hero"><span>${esc(FREQUENCIES[f.frequency].label)} payment${fixedMode ? ' · fixed' : ''}</span><b>${money(payment)}</b><small>${f.term} payments · ${fmtDate(f.firstDue)} → ${fmtDate(lastDue)}${Math.abs(lastPayment - payment) > 0.009 ? ` · last payment ${money(lastPayment)}` : ''}</small></div>
+      ${termWarn ? `<div class="alert warn">${esc(termWarn)}</div>` : ''}
       <div class="til small-til">
         <div><span>APR</span><b>${(+f.apr || 0).toFixed(2)}%</b></div>
         <div><span>Finance charge</span><b>${money(financeCharge)}</b></div>
@@ -163,6 +186,7 @@ export function viewDealDesk(el, _id, params) {
         <div><span>Total sale price</span><b>${money(r2(totalOfPayments + r.totalDown))}</b></div>
       </div>
       <dl class="dl">
+        <dt>Interest</dt><dd>${f.interestMethod === 'fixed' ? 'Fixed (precomputed)' : 'Simple, daily'}</dd>
         <dt>Sales tax</dt><dd>${money(r.salesTax)}</dd><dt>Cash price incl. fees</dt><dd>${money(r.totalCashPrice)}</dd>
         <dt>Total down</dt><dd>${money(r.totalDown)}${deferredDown ? ` <span class="muted small">(${money(deferredDown)} deferred)</span>` : ''}</dd>
         <dt>Monthly equivalent</dt><dd>${money(monthly)}</dd>
@@ -182,14 +206,8 @@ export function viewDealDesk(el, _id, params) {
     }
     calc();
   });
-  $('#solve', el).onclick = () => {
-    const f = formData(form);
-    const deferredDown = pickups.reduce((a, p) => a + (+p.amount || 0), 0);
-    const r = deskDeal({ ...f, deferredDown });
-    const n = termForPayment(r.amountFinanced, f.apr, f.target, f.frequency);
-    if (!isFinite(n)) return toast('That payment does not cover the interest');
-    $('[name=term]', el).value = n; calc(); toast(`${n} payments`);
-  };
+  wireVin(form, { vin: 'v_vin', year: 'v_year', make: 'v_make', model: 'v_model', trim: 'v_trim' });
+  wireAddress(form, { address: 'c_address', city: 'c_city', state: 'c_state', zip: 'c_zip' });
   calc();
 
   form.addEventListener('submit', async (e) => {
@@ -197,14 +215,16 @@ export function viewDealDesk(el, _id, params) {
     const { f, r } = last;
     if (!f.customerId && !(f.c_firstName && f.c_lastName)) return toast('Enter the buyer name');
     if (!(r.amountFinanced > 0)) return toast('Amount financed must be above zero');
+    if (f.payMode === 'fixed' && !(f.paymentOverride > 0)) return toast('Fix the payment amount first');
     let customer = getCustomer(f.customerId);
     if (!customer) customer = upsert('customers', { ...pick(f, 'c_', CUST_KEYS), references: readRefs(f) });
     let vehicle = getVehicle(f.vehicleId);
-    if (!vehicle) vehicle = upsert('vehicles', { vin: (f.v_vin || '').toUpperCase(), stock: f.v_stock, year: f.v_year, make: f.v_make, model: f.v_model, mileage: f.v_mileage, cost: f.v_cost, color: f.v_color, price: f.cashPrice, status: 'sold', purchasedDate: todayISO() });
+    if (!vehicle) vehicle = upsert('vehicles', { vin: (f.v_vin || '').toUpperCase(), stock: f.v_stock, year: f.v_year, make: f.v_make, model: f.v_model, trim: f.v_trim, mileage: f.v_mileage, cost: f.v_cost, color: f.v_color, price: f.cashPrice, status: 'sold', purchasedDate: todayISO() });
     vehicle.status = 'sold'; vehicle.soldDate = f.contractDate;
     const deal = {
       id: uid('d'), number: nextNumber('deal'), customerId: customer.id, vehicleId: vehicle.id,
       contractDate: f.contractDate, firstDue: f.firstDue || firstDueDefault(f), frequency: f.frequency, term: f.term, apr: +f.apr || 0,
+      interestMethod: f.interestMethod || 'simple',
       payment: r.payment, amountFinanced: r.amountFinanced, cashPrice: f.cashPrice, docFee: f.docFee, titleFees: f.titleFees, salesTax: r.salesTax, taxRate: f.taxRate,
       serviceContract: f.serviceContract, gap: f.gap, otherFees: f.otherFees, tradeAllowance: f.tradeAllowance, tradePayoff: f.tradePayoff, cashDown: f.cashDown || 0,
       totalOfPayments: r.totalOfPayments, financeCharge: r.financeCharge, status: 'active',
@@ -255,7 +275,7 @@ export function viewImport(el) {
         ${field('First name', 'firstName', data.firstName)}${field('Last name', 'lastName', data.lastName)}
         ${field('Phone', 'phone', data.phone)}${field('Email', 'email', data.email)}
         ${field('Address', 'address', data.address, { cls: 'span2' })}${field('Co-buyer', 'coBuyer', data.coBuyer)}
-        <h4 class="span2">Vehicle ${existingV ? '— matches inventory' : ''}</h4>
+        <h4 class="span2">Vehicle ${existingV ? '— matches inventory' : ''}</h4><div class="span2">${autofillToggle()}</div>
         ${field('VIN', 'vin', data.vin)}${field('Year', 'year', data.year)}${field('Make', 'make', data.make)}${field('Model', 'model', data.model)}
         <h4 class="span2">Terms</h4>
         ${field('Cash price', 'cashPrice', data.cashPrice, { type: 'number' })}${field('Cash down', 'cashDown', data.cashDown, { type: 'number' })}
@@ -267,6 +287,7 @@ export function viewImport(el) {
       ${text ? `<details class="mt"><summary>Show text read from the PDF</summary><pre class="raw">${esc(text.slice(0, 6000))}</pre></details>` : ''}
       <div class="row-gap mt"><button class="btn primary" id="go">Continue to deal desk</button></div>
     </section>`;
+    wireVin($('#imp', res), { vin: 'vin', year: 'year', make: 'make', model: 'model' });
     $('#go', res).onclick = () => {
       const f = formData($('#imp', res));
       const draft = {
@@ -311,8 +332,9 @@ export function viewCustomer(el, id) {
   el.innerHTML = `<a class="back" href="#/customers">← Customers</a>
     ${pageHead(isNew ? 'New customer' : custName(c), isNew ? '' : esc(c.phone || ''), isNew ? '' : `<a class="btn primary" href="#/new-deal?customer=${c.id}">New deal for ${esc(c.firstName)}</a>`)}
     ${ds.length ? `<section class="card"><h3>Accounts</h3><table class="tbl"><tbody>${ds.map(d => { const s = acct(d); return `<tr data-href="#/account/${d.id}"><td>#${d.number}</td><td>${esc(vehicleName(getVehicle(d.vehicleId)))}</td><td class="num">${money(s.payoff)}</td><td>${s.daysLate ? `<span class="neg">${s.daysLate} days late</span>` : d.status}</td></tr>`; }).join('')}</tbody></table></section>` : ''}
-    <section class="card"><h3>Details</h3><form id="cf" class="form-grid">${customerFields(c)}${referencesBlock(c.references)}${field('Notes', 'notes', c.notes, { type: 'textarea', cls: 'span2' })}</form>
+    <section class="card"><div class="card-head"><h3>Details</h3>${autofillToggle()}</div><form id="cf" class="form-grid">${customerFields(c)}${referencesBlock(c.references)}${field('Notes', 'notes', c.notes, { type: 'textarea', cls: 'span2' })}</form>
     <div class="row-gap mt"><button class="btn primary" id="save">Save</button>${!isNew && !ds.length ? '<button class="btn danger" id="del">Delete</button>' : ''}</div></section>`;
+  wireAddress($('#cf', el), { address: 'address', city: 'city', state: 'state', zip: 'zip' });
   $('#save', el).onclick = () => {
     const f = formData($('#cf', el));
     if (!f.firstName || !f.lastName) return toast('First and last name are required');
@@ -352,8 +374,9 @@ export function viewVehicle(el, id) {
   el.innerHTML = `<a class="back" href="#/inventory">← Inventory</a>
     ${pageHead(isNew ? 'Add vehicle' : vehicleName(v), isNew ? '' : esc(v.vin || ''), !isNew && (v.status === 'available' || v.status === 'repo') ? `<a class="btn primary" href="#/new-deal?vehicle=${v.id}">Sell this vehicle</a>` : '')}
     ${deals.length ? `<section class="card"><h3>Finance history</h3><table class="tbl"><tbody>${deals.map(d => `<tr data-href="#/account/${d.id}"><td>#${d.number}</td><td>${esc(custName(getCustomer(d.customerId)))}</td><td>${fmtDate(d.contractDate)}</td><td>${d.status}</td></tr>`).join('')}</tbody></table></section>` : ''}
-    <section class="card"><form id="vf" class="form-grid">${vehicleFields(v)}</form>
+    <section class="card"><div class="card-head"><h3>Vehicle details</h3>${autofillToggle()}</div><form id="vf" class="form-grid">${vehicleFields(v)}</form>
     <div class="row-gap mt"><button class="btn primary" id="save">Save</button>${!isNew && !deals.length ? '<button class="btn danger" id="del">Delete</button>' : ''}</div></section>`;
+  wireVin($('#vf', el), { vin: 'vin', year: 'year', make: 'make', model: 'model', trim: 'trim' });
   $('#save', el).onclick = () => {
     const f = formData($('#vf', el));
     f.vin = (f.vin || '').toUpperCase();

@@ -296,3 +296,20 @@ code { font-family: var(--mono); font-size: 12px; background: var(--surface-2); 
   .ref-row { grid-template-columns: 1fr; }
   .tbl { font-size: 13px; }
 }
+
+/* Auto-fill */
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.card-head h3 { margin: 0; }
+.autofill-toggle { font-size: 12px; color: var(--ink-2); min-height: 0; align-self: center; }
+.autofill-toggle input { width: 16px; height: 16px; }
+.has-inline { display: grid; grid-template-columns: 1fr auto; column-gap: 6px; align-items: center; position: relative; }
+.has-inline > label, .has-inline > .af-status, .has-inline > .af-list { grid-column: 1 / -1; }
+.inline-btn { min-height: 36px; }
+.af-status:empty { display: none; }
+.af-status { margin-top: 4px; }
+.af-list { position: absolute; top: 100%; left: 0; right: 0; z-index: 40; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,.15); overflow: hidden; margin-top: 2px; }
+.af-list button { display: block; width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--line); padding: 8px 12px; font: inherit; cursor: pointer; color: var(--ink); }
+.af-list button:last-child { border-bottom: 0; }
+.af-list button:hover { background: var(--surface-2); }
+.af-list button span { display: block; font-size: 12px; color: var(--muted); }
+input[readonly] { background: var(--surface-2); color: var(--ink-2); }

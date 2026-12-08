@@ -12,6 +12,8 @@ export const DEFAULT_SETTINGS = {
   defaultApr: 18,
   defaultTerm: 104,
   defaultFrequency: 'weekly',
+  defaultInterestMethod: 'simple',
+  autoFill: true,
   graceDays: 10,
   lateFeePct: 5,
   lateFeeMin: 0,
