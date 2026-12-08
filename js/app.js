@@ -1,8 +1,11 @@
-import { db, save, getCustomer, getVehicle, getDeal, uid, nextNumber, putDoc, getDoc, deleteDoc, audit, currentUser, hashPin } from './store.js';
+import { db, save, getCustomer, getVehicle, getDeal, uid, nextNumber, putDoc, getDoc, deleteDoc, docBlob, audit, currentUser, hashPin } from './store.js';
+import { inArtifact } from './platform.js';
 import { initCloud, cloudEnabled } from './cloud.js';
+import { initDbSync } from './dbsync.js';
+import { cap } from './platform.js';
 import { editTermsModal, deferModal, dueDateModal, repoModal, chargeOffModal, pickupPayModal, printPaidInFull, printCoupons, printBillOfSale } from './servicing.js';
 import { serviceAccount, todayISO, addDays, daysBetween, fmtMoney, fmtDate, BUCKETS, FREQUENCIES, scheduledBetween, r2 } from './finance.js';
-import { esc, $, $$, modal, closeModal, toast, field, formData, printHTML, statusBadge, bucketBadge, badge } from './ui.js';
+import { esc, $, $$, modal, closeModal, toast, field, formData, printHTML, statusBadge, bucketBadge, badge, ask, downloadFile } from './ui.js';
 import { buildQueue, autoSend, vehicleName, smsLink, fillTemplate } from './reminders.js';
 import { viewDealDesk, viewImport, viewCustomers, viewCustomer, viewInventory, viewVehicle } from './views-deals.js';
 import { viewCollections, viewReminders, viewInsurance, viewReports, viewSettings } from './views-ops.js';
@@ -315,11 +318,11 @@ function viewAccount(el, id, params) {
   }
 
   // Row actions
-  el.addEventListener('click', (e) => {
+  el.addEventListener('click', async (e) => {
     const t = e.target.closest('button'); if (!t) return;
     if (t.dataset.receipt) { const p = d.payments.find(x => x.id === t.dataset.receipt); printReceipt(d, p); }
     if (t.dataset.reverse) reverseModal(d, t.dataset.reverse);
-    if (t.dataset.waive) { if (confirm('Waive this late fee?')) { (d.waivedFees = d.waivedFees || []).push(+t.dataset.waive); save(); render(); } }
+    if (t.dataset.waive) { if (await ask('Waive this late fee?', { ok: 'Waive fee' })) { (d.waivedFees = d.waivedFees || []).push(+t.dataset.waive); save(); render(); } }
     if (t.dataset.deladj) { d.adjustments = d.adjustments.filter(a => a.id !== t.dataset.deladj); save(); render(); }
     if (t.dataset.kept) { const p = d.promises.find(x => x.id === t.dataset.kept); p.kept = true; save(); render(); }
     if (t.dataset.delprom) { d.promises = d.promises.filter(x => x.id !== t.dataset.delprom); save(); render(); }
@@ -341,7 +344,7 @@ function viewAccount(el, id, params) {
       text: () => { const msg = fillTemplate(s.daysLate ? settings.templates.late : settings.templates.upcoming, { first: c.firstName, dealer: settings.dealerName, phone: settings.dealerPhone, amount: money(s.daysLate ? s.pastDue + s.feesOwed : s.nextAmount), due: fmtDate(s.nextDue), days: s.daysLate, pastdue: money(s.pastDue + s.feesOwed), vehicle: vehicleName(v) }); location.href = smsLink(c.phone, msg); },
       defer: () => deferModal(d), duedate: () => dueDateModal(d), repo: () => repoModal(d), chargeoff: () => chargeOffModal(d), edit: () => editTermsModal(d),
       coupons: () => printCoupons(d), bos: () => printBillOfSale(d), pif: () => printPaidInFull(d),
-      delete: () => { if (confirm('Delete this account and its payment history? This cannot be undone.')) { audit('delete account', `#${d.number} ${custName(c)}`, d.id); db().deals = db().deals.filter(x => x.id !== d.id); if (v.id) v.status = 'available'; save(); go('accounts'); } },
+      delete: async () => { if (await ask('Delete this account and its payment history? This cannot be undone.', { ok: 'Delete account', danger: true })) { audit('delete account', `#${d.number} ${custName(c)}`, d.id); db().deals = db().deals.filter(x => x.id !== d.id); if (v.id) v.status = 'available'; save(); go('accounts'); } },
     })[a]?.();
   });
 }
@@ -351,8 +354,18 @@ async function drawDocs(d, target) {
   target.innerHTML = docs.length ? docs.map(x => `<div class="doc"><span class="doc-ic">${x.type?.includes('pdf') ? 'PDF' : x.type?.startsWith('image') ? 'IMG' : 'FILE'}</span><div><strong>${esc(x.name)}</strong><div class="muted small">${(x.size / 1024).toFixed(0)} KB · ${new Date(x.added).toLocaleDateString()}</div></div><button class="link" data-open="${x.id}">Open</button><button class="link danger" data-del="${x.id}">Delete</button></div>`).join('') : '<p class="muted">No documents yet.</p>';
   target.onclick = async (e) => {
     const o = e.target.dataset.open, del = e.target.dataset.del;
-    if (o) { const doc = await getDoc(o); window.open(URL.createObjectURL(doc.blob), '_blank'); }
-    if (del && confirm('Delete this document?')) { await deleteDoc(del); d.docIds = d.docIds.filter(x => x !== del); save(); drawDocs(d, target); }
+    if (o) {
+      const doc = await getDoc(o);
+      try {
+        const blob = await docBlob(doc);
+        if (/^image\//.test(doc.type)) {
+          const url = URL.createObjectURL(blob);
+          modal(doc.name, `<img src="${url}" alt="" style="width:100%;border-radius:8px">`, { wide: true, actions: `<button class="btn" data-close>Close</button><button class="btn primary" id="dlf">Download</button>`, onMount: m => { $('#dlf', m).onclick = () => downloadFile(doc.name, blob); } });
+        } else if (inArtifact) downloadFile(doc.name, blob);
+        else window.open(URL.createObjectURL(blob), '_blank');
+      } catch { toast('That file could not be opened'); }
+    }
+    if (del && await ask('Delete this document?', { ok: 'Delete', danger: true })) { await deleteDoc(del); d.docIds = d.docIds.filter(x => x !== del); save(); drawDocs(d, target); }
   };
 }
 
@@ -378,10 +391,10 @@ export function paymentModal(d) {
     actions: `<button class="btn" data-close>Cancel</button><button class="btn primary" id="ok">Post payment</button>`,
     onMount: (m) => {
       $$('.chip', m).forEach(b => b.onclick = () => { $('[name=amount]', m).value = b.dataset.amt; });
-      $('#ok', m).onclick = () => {
+      $('#ok', m).onclick = async () => {
         const f = formData($('#f', m));
         if (!(f.amount > 0)) return toast('Enter an amount');
-        if (f.amount > s.payoff + 0.01 && !confirm(`${money(f.amount)} is more than the payoff of ${money(s.payoff)}. The extra ${money(f.amount - s.payoff)} would be owed back to the customer. Post it anyway?`)) return;
+        if (f.amount > s.payoff + 0.01 && !await ask(`${money(f.amount)} is more than the payoff of ${money(s.payoff)}. The extra ${money(f.amount - s.payoff)} would be owed back to the customer. Post it anyway?`)) return;
         const p = { id: uid('p'), date: f.date || todayISO(), amount: r2(f.amount), method: f.method, ref: f.ref, receipt: nextNumber('receipt'), postedAt: new Date().toISOString(), by: currentUser() };
         audit('payment', `${money(p.amount)} ${p.method} receipt #${p.receipt}`, d.id);
         (d.payments = d.payments || []).push(p);
@@ -646,6 +659,8 @@ function remoteRender() {
   clearTimeout(remoteTimer);
   const busy = document.querySelector('.modal-backdrop, .lock') || (document.activeElement && document.activeElement.closest('#main') && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName));
   if (busy) { remoteTimer = setTimeout(remoteRender, 2000); return; }
+  // Screens with forms you're filling in keep what you typed; they show new data next time they open
+  if (/^#\/(import|new-deal|customer\/|vehicle\/|settings)/.test(location.hash)) { invalidate(); return; }
   invalidate(); render();
 }
 const chip = $('#cloud-chip');
@@ -656,6 +671,25 @@ window.addEventListener('ihf-cloud', (e) => {
   chip.textContent = label; chip.className = 'badge sync-chip ' + kind; chip.hidden = !label;
 });
 window.addEventListener('offline', () => window.dispatchEvent(new CustomEvent('ihf-cloud', { detail: 'offline' })));
-if (cloudEnabled()) initCloud({ onChange: remoteRender });
+if (inArtifact) {
+  initDbSync({
+    onChange: remoteRender,
+    onNoAccess: () => {
+      const w = document.createElement('div');
+      w.className = 'lock';
+      w.innerHTML = '<div class="lock-box"><div class="logo">$</div><h2>Editor access needed</h2><p class="muted">This dealership\'s accounts are private. Ask the owner to share the artifact with you as an Editor.</p></div>';
+      document.body.appendChild(w);
+    },
+  });
+  // Installed as a PC app: give it its own icon
+  cap('desktop').then(dk => {
+    if (!dk?.app?.dock) return;
+    const c = document.createElement('canvas'); c.width = c.height = 256;
+    const g = c.getContext('2d');
+    g.fillStyle = '#1f5f4a'; g.beginPath(); g.roundRect(8, 8, 240, 240, 52); g.fill();
+    g.fillStyle = '#fff'; g.font = 'bold 150px Inter, Arial, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('$', 128, 138);
+    dk.app.dock.setIcon(c.toDataURL('image/png')).catch(() => {});
+  });
+} else if (cloudEnabled()) initCloud({ onChange: remoteRender });
 autoSend().then(n => { if (n) { toast(`${n} reminders sent automatically`); render(); } });
 setInterval(() => autoSend().then(n => n && render()), 60 * 60 * 1000);

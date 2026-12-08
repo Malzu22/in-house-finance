@@ -92,6 +92,7 @@ export async function sendWebhook(items) {
 
 // Called on start-up and hourly: sends the queue automatically when enabled.
 export async function autoSend() {
+  if (typeof window.claude?.use === 'function') return 0; // webhooks can't be reached from inside an artifact
   const { settings } = db();
   if (!settings.autoSendWebhook || !settings.webhookUrl) return 0;
   const q = buildQueue();

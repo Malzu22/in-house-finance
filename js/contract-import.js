@@ -152,3 +152,81 @@ export function extractContract(text) {
   Object.keys(r).forEach(k => (r[k] === undefined || Number.isNaN(r[k])) && delete r[k]);
   return r;
 }
+
+// ---------------- Claude reads the contract (artifact mode) ----------------
+import { askClaudeJSON, claudeImageLimit } from './platform.js';
+
+async function pdfPagesAsImages(file, maxPages) {
+  await loadScript(PDFJS);
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc = WORKER;
+  const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+  const out = [];
+  let text = '';
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    try { const tc = await page.getTextContent(); text += tc.items.map(i => i.str).join(' ') + '\n\n'; } catch { /* scanned page */ }
+    if (out.length < maxPages) {
+      const vp0 = page.getViewport({ scale: 1 });
+      const scale = Math.min(2.2, 1600 / Math.max(vp0.width, vp0.height));
+      const vp = page.getViewport({ scale });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(vp.width); canvas.height = Math.round(vp.height);
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      out.push(await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.88)));
+    }
+  }
+  return { images: out, text, pages: pdf.numPages };
+}
+
+const FIELDS = `{
+  "buyer": {"firstName": "", "lastName": "", "address": "street only", "city": "", "state": "2-letter", "zip": "", "phone": "", "email": "", "dob": "YYYY-MM-DD", "dl": "driver's license number"},
+  "coBuyer": {"name": "", "phone": ""},
+  "vehicle": {"vin": "17 characters", "year": "", "make": "", "model": "", "trim": "", "color": "", "mileage": 0, "newOrUsed": "new|used"},
+  "contractDate": "YYYY-MM-DD",
+  "firstDue": "YYYY-MM-DD (first installment due date)",
+  "frequency": "weekly|biweekly|semimonthly|monthly",
+  "term": 0, "payment": 0, "finalPayment": 0,
+  "apr": 0, "financeCharge": 0, "amountFinanced": 0, "totalOfPayments": 0, "totalSalePrice": 0,
+  "cashPrice": 0, "docFee": 0, "salesTax": 0, "titleFees": 0, "serviceContract": 0, "gap": 0, "otherFees": 0,
+  "tradeAllowance": 0, "tradePayoff": 0, "cashDown": 0,
+  "deferredDown": [{"date": "YYYY-MM-DD", "amount": 0}],
+  "interestMethod": "simple|fixed",
+  "lateCharge": "the late charge terms as written",
+  "seller": "dealer name on the contract",
+  "notes": ["anything unclear, hand-written, crossed out, or numbers that don't add up"],
+  "confidence": "high|medium|low"
+}`;
+
+/** Ask Claude to read a contract file (PDF or photo). Returns the parsed fields. */
+export async function readContractWithClaude(file, onStatus = () => {}) {
+  const maxImages = await claudeImageLimit();
+  let images = [], text = '', pages = 1;
+  if (file.type === 'application/pdf') {
+    onStatus('Preparing the pages…');
+    ({ images, text, pages } = await pdfPagesAsImages(file, Math.max(0, Math.min(maxImages, 8))));
+  } else if (file.type.startsWith('image/')) {
+    if (!maxImages) throw new Error('This view cannot send images to Claude — upload the PDF instead.');
+    images = [file];
+  } else throw new Error('Upload a PDF or a photo of the contract.');
+  if (!images.length && text.replace(/\s/g, '').length < 80) throw new Error('No readable pages — try a PDF or a clearer photo.');
+  onStatus(`Claude is reading ${pages > 1 ? pages + ' pages' : 'the contract'}…`);
+  const prompt = `You are reading a US motor vehicle retail installment contract (buy here pay here / in-house financing) for a car dealership's records. ${images.length ? `The ${images.length} image(s) are its page(s) in order${pages > images.length ? ` (the first ${images.length} of ${pages})` : ''}.` : ''}${text.trim() ? ' The text layer extracted from the PDF is below; use it to confirm numbers, but trust the page images for layout, checked boxes and handwriting.' : ''}
+
+Extract the fields below. Rules:
+- Use only what the contract shows. Never guess: use null for anything not on it.
+- Money and rates are plain numbers (no $ , or %). Dates are YYYY-MM-DD. The VIN is exactly 17 characters with no I, O or Q — read it carefully.
+- "payment" is the regular installment amount; "finalPayment" is the last one if the schedule shows a different amount; "term" is the number of payments.
+- Read the Truth-in-Lending box: ANNUAL PERCENTAGE RATE, FINANCE CHARGE, Amount Financed, Total of Payments, Total Sale Price.
+- From the itemization of amount financed: cash price, documentary fee, sales tax, title/license/registration fees, service contract, GAP, other charges, trade-in allowance and payoff, cash down payment, and any deferred (pickup) down payments with their dates.
+- interestMethod: "simple" if it says simple interest / interest computed on the daily unpaid balance; "fixed" if it is a precomputed (add-on / Rule of 78 / precomputed) contract; null if unclear.
+- Put anything uncertain or inconsistent in "notes", and set "confidence".
+
+Reply with only this JSON object:
+${FIELDS}
+${text.trim() ? `\nPDF text layer:\n"""\n${text.slice(0, 60000)}\n"""` : ''}`;
+  const data = await askClaudeJSON(prompt, images.length ? { images } : {});
+  if (!data || typeof data !== 'object') throw new Error('Claude\'s answer could not be read — try again.');
+  return { data, text };
+}

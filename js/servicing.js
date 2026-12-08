@@ -2,7 +2,7 @@
 // charge-off, pickup-payment receipts, and printable letters/forms.
 import { db, save, getCustomer, getVehicle, uid, nextNumber, audit } from './store.js';
 import { todayISO, addDays, daysBetween, fmtMoney as money, fmtDate, FREQUENCIES, r2, amortize } from './finance.js';
-import { esc, $, modal, closeModal, toast, field, formData, printHTML } from './ui.js';
+import { esc, $, modal, closeModal, toast, field, formData, printHTML, ask } from './ui.js';
 import { render, acct, invalidate, custName, letterhead, printReceipt } from './app.js';
 import { vehicleName } from './reminders.js';
 import { METHOD_OPTIONS } from './views-deals.js';
@@ -55,7 +55,7 @@ export function deferModal(d) {
     </form>
     <p class="muted small">Texas (Fin. Code §348.114) limits one deferment to three months of installments; up to ${maxPeriods} ${FREQUENCIES[d.frequency].label.toLowerCase()} payment(s) here. Get the buyer's signed deferment agreement and keep it in Documents.${d.interestMethod !== 'fixed' ? ' On simple interest, interest keeps accruing daily during the deferment.' : ''}</p>`, {
     actions: `<button class="btn" data-close>Cancel</button><button class="btn primary" id="ok">Defer</button>`,
-    onMount: m => $('#ok', m).onclick = () => {
+    onMount: m => $('#ok', m).onclick = async () => {
       const f = formData($('#f', m));
       const periods = Math.round(+f.periods || 0);
       if (periods < 1 || periods > maxPeriods) return toast(`Choose 1 to ${maxPeriods}`);
@@ -66,7 +66,7 @@ export function deferModal(d) {
       note(d, 'note', `Deferred ${periods} payment(s) from installment #${fromIdx + 1}. New next due ${fmtDate(after.schedule[fromIdx].due)}.${f.note ? ' ' + f.note : ''}`);
       audit('deferment', `${periods} payment(s) from #${fromIdx + 1}`, d.id);
       save(); closeModal(); toast('Payments deferred'); render();
-      if (confirm('Print a deferment agreement for the buyer to sign?')) printDeferment(d, periods, fromIdx, +f.fee || 0);
+      if (await ask('Print a deferment agreement for the buyer to sign?', { ok: 'Print', cancel: 'Not now' })) printDeferment(d, periods, fromIdx, +f.fee || 0);
     },
   });
 }
@@ -126,8 +126,8 @@ export function repoModal(d) {
     wide: true,
     actions: `<button class="btn" data-close>Cancel</button>${inRepo ? '<button class="btn" id="reinstate">Reinstate (customer redeemed)</button>' : ''}<button class="btn primary" id="ok">${inRepo ? 'Save' : 'Mark repossessed'}</button>`,
     onMount: m => {
-      $('#reinstate', m)?.addEventListener('click', () => {
-        if (!confirm('Reinstate this account and give the vehicle back to the customer?')) return;
+      $('#reinstate', m)?.addEventListener('click', async () => {
+        if (!await ask('Reinstate this account and give the vehicle back to the customer?')) return;
         d.status = 'active'; if (v.id) v.status = 'sold';
         note(d, 'note', 'Account reinstated; vehicle returned to customer.'); audit('reinstate', '', d.id);
         save(); closeModal(); render();

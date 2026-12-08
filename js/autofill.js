@@ -2,6 +2,7 @@
 // When "Auto-fill automatically" is on, lookups run as you type; when off, use the Decode / Look up buttons.
 import { db, save } from './store.js';
 import { esc, toast } from './ui.js';
+import { inArtifact, askClaudeJSON } from './platform.js';
 
 const STATES = { alabama: 'AL', alaska: 'AK', arizona: 'AZ', arkansas: 'AR', california: 'CA', colorado: 'CO', connecticut: 'CT', delaware: 'DE', 'district of columbia': 'DC', florida: 'FL', georgia: 'GA', hawaii: 'HI', idaho: 'ID', illinois: 'IL', indiana: 'IN', iowa: 'IA', kansas: 'KS', kentucky: 'KY', louisiana: 'LA', maine: 'ME', maryland: 'MD', massachusetts: 'MA', michigan: 'MI', minnesota: 'MN', mississippi: 'MS', missouri: 'MO', montana: 'MT', nebraska: 'NE', nevada: 'NV', 'new hampshire': 'NH', 'new jersey': 'NJ', 'new mexico': 'NM', 'new york': 'NY', 'north carolina': 'NC', 'north dakota': 'ND', ohio: 'OH', oklahoma: 'OK', oregon: 'OR', pennsylvania: 'PA', 'rhode island': 'RI', 'south carolina': 'SC', 'south dakota': 'SD', tennessee: 'TN', texas: 'TX', utah: 'UT', vermont: 'VT', virginia: 'VA', washington: 'WA', 'west virginia': 'WV', wisconsin: 'WI', wyoming: 'WY' };
 const stateAbbr = (s) => !s ? '' : s.length === 2 ? s.toUpperCase() : STATES[s.toLowerCase()] || s;
@@ -25,6 +26,12 @@ function bindToggles(root) {
 
 // ---------- VIN ----------
 export async function decodeVin(vin) {
+  if (inArtifact) {
+    // The artifact can't reach the NHTSA website, so Claude decodes the VIN's structure
+    const r = await askClaudeJSON(`Decode this vehicle VIN: ${vin}\nUse the VIN's structure (WMI, model year code in position 10, VDS). Reply with only JSON: {"year": "", "make": "", "model": "", "trim": "", "body": "", "engine": "", "sure": true|false}. Use null for anything you can't tell from the VIN; set "sure" false if the model or trim is a guess.`, { modelTier: 'quick', cache: { gcTime: 86400000 } });
+    if (!r?.make) throw new Error('VIN not recognized');
+    return { year: r.year ? String(r.year) : '', make: titleCase(r.make), model: r.model || '', trim: r.trim || '', body: r.body || '', engine: r.engine || '', warning: r.sure === false ? 'Decoded by Claude — check the model and trim' : '' };
+  }
   const res = await fetch(`https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues/${encodeURIComponent(vin)}?format=json`);
   if (!res.ok) throw new Error('VIN service unavailable');
   const r = (await res.json()).Results?.[0] || {};
@@ -83,6 +90,11 @@ async function searchAddress(q) {
     .filter((a, i, arr) => arr.findIndex(b => b.street === a.street && b.zip === a.zip) === i).slice(0, 6);
 }
 export async function zipLookup(zip) {
+  if (inArtifact) {
+    const r = await askClaudeJSON(`US ZIP code ${zip}: reply with only JSON {"city": "main city name", "state": "2-letter state"}`, { modelTier: 'quick', cache: { gcTime: 86400000 } });
+    if (!r?.city) throw new Error('ZIP not found');
+    return { city: r.city, state: String(r.state || '').toUpperCase() };
+  }
   const res = await fetch(`https://api.zippopotam.us/us/${zip}`);
   if (!res.ok) throw new Error('ZIP not found');
   const p = (await res.json()).places?.[0];
@@ -124,9 +136,17 @@ export function wireAddress(root, names) {
       list.hidden = false;
     } catch (e) { list.innerHTML = '<div class="pad muted small">Address lookup unavailable.</div>'; list.hidden = !force; }
   };
-  btn.onclick = () => show(true);
+  if (inArtifact) {
+    btn.textContent = 'City from ZIP';
+    btn.title = 'Fill city and state from the ZIP code';
+    btn.onclick = async () => {
+      const z = el('zip')?.value.trim();
+      if (!/^\d{5}$/.test(z || '')) { toast('Type the 5-digit ZIP first'); return; }
+      try { const r = await zipLookup(z); if (el('city')) el('city').value = r.city; if (el('state')) el('state').value = r.state; } catch (e) { toast(e.message); }
+    };
+  } else btn.onclick = () => show(true);
   addr.addEventListener('input', (e) => {
-    if (!e.isTrusted || !isAuto()) return;
+    if (inArtifact || !e.isTrusted || !isAuto()) return;
     clearTimeout(timer); timer = setTimeout(() => show(false), 350);
   });
   list.addEventListener('mousedown', (e) => { const b = e.target.closest('[data-i]'); if (b) { e.preventDefault(); fill(results[+b.dataset.i]); } });

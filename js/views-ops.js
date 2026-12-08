@@ -1,8 +1,11 @@
 import { db, save, getCustomer, getVehicle, replaceAll, resetAll, allDocs, putDoc, DEFAULT_SETTINGS, audit, hashPin } from './store.js';
 import { todayISO, addDays, daysBetween, fmtMoney as money, fmtDate, BUCKETS, scheduledBetween, r2, FREQUENCIES } from './finance.js';
-import { esc, $, $$, field, formData, toast, downloadFile, toCSV, bucketBadge, badge, printHTML } from './ui.js';
+import { esc, $, $$, field, formData, toast, downloadFile, toCSV, bucketBadge, badge, printHTML, ask } from './ui.js';
 import { go, render, pageHead, empty, custName, acct, kpi, paymentModal, noteModal, promiseModal, letterhead } from './app.js';
 import { cloudEnabled, cloudEmail, cloudStatus, signOut } from './cloud.js';
+import { inArtifact, cap } from './platform.js';
+import { dbStatus } from './dbsync.js';
+const syncOn = () => cloudEnabled() || inArtifact;
 import { buildQueue, smsLink, mailLink, logSent, sendWebhook, vehicleName, fillTemplate } from './reminders.js';
 
 // ---------------- Collections ----------------
@@ -94,11 +97,13 @@ export function viewReminders(el) {
         <td class="msg">${esc(it.message)}</td>
         <td class="row-actions nowrap">${it.phone ? `<a class="btn sm" data-i="${i}" data-ch="text" href="${smsLink(it.phone, it.message)}">Text</a>` : ''}
           ${it.email ? `<a class="btn sm" data-i="${i}" data-ch="email" href="${mailLink(it.email, settings.dealerName + ' payment reminder', it.message)}">Email</a>` : ''}
-          <button class="link" data-i="${i}" data-ch="manual">Mark sent</button></td></tr>`).join('')}
+          <button class="btn sm" data-copy="${i}">Copy</button><button class="link" data-i="${i}" data-ch="manual">Mark sent</button></td></tr>`).join('')}
     </tbody></table></div>` : empty('All caught up — no reminders due today.')}
     <h3 class="mt">Recently sent</h3>
     ${recent.length ? `<table class="tbl"><tbody>${recent.map(r => { const d = db().deals.find(x => x.id === r.dealId); return `<tr><td>${new Date(r.date).toLocaleString()}</td><td>${esc(custName(getCustomer(d?.customerId)))}</td><td>${esc(labels[r.type] || r.type)}</td><td>${esc(r.channel)}</td></tr>`; }).join('')}</tbody></table>` : '<p class="muted">Nothing sent yet.</p>'}`;
-  el.addEventListener('click', e => {
+  el.addEventListener('click', async e => {
+    const cp = e.target.closest('[data-copy]');
+    if (cp) { try { await navigator.clipboard.writeText(q[+cp.dataset.copy].message); toast('Message copied — paste it into your texting app'); } catch { toast('Copy did not work here'); } return; }
     const t = e.target.closest('[data-ch]'); if (!t) return;
     const it = q[+t.dataset.i];
     logSent(it, t.dataset.ch);
@@ -274,9 +279,10 @@ export function viewSettings(el) {
       <div class="form-grid">${field('Upcoming payment', 'tpl_upcoming', s.templates.upcoming, { type: 'textarea' })}${field('Due today', 'tpl_due', s.templates.due, { type: 'textarea' })}${field('Past due', 'tpl_late', s.templates.late, { type: 'textarea' })}${field('Insurance', 'tpl_insurance', s.templates.insurance, { type: 'textarea' })}</div>
       <h4>Spanish messages <span class="muted small">(for customers set to Español)</span></h4>
       <div class="form-grid">${field('Próximo pago', 'es_upcoming', s.templatesEs.upcoming, { type: 'textarea' })}${field('Vence hoy', 'es_due', s.templatesEs.due, { type: 'textarea' })}${field('Atrasado', 'es_late', s.templatesEs.late, { type: 'textarea' })}${field('Seguro', 'es_insurance', s.templatesEs.insurance, { type: 'textarea' })}</div>
+      ${inArtifact ? '<p class="muted small">Automatic texts and emails through a webhook work on the website version of this app; inside Claude, send each reminder with one tap from the Reminders page.</p><div hidden>' : ''}
       <h4>Automatic sending</h4>
       <p class="muted small">Paste a webhook from Zapier, Make or n8n that sends a text (Twilio) and/or an email (Gmail). Each reminder is posted as JSON: <code>type, message, phone, email, customer, subject</code>. With auto-send on, today's queue goes out whenever the app is open.</p>
-      <div class="form-grid">${field('Webhook URL', 'webhookUrl', s.webhookUrl, { type: 'url', placeholder: 'https://hooks.zapier.com/…', cls: 'span2' })}${field('Send reminders automatically', 'autoSendWebhook', s.autoSendWebhook, { type: 'checkbox' })}<div><button type="button" class="btn sm" id="test">Send a test</button></div></div>
+      <div class="form-grid">${field('Webhook URL', 'webhookUrl', s.webhookUrl, { type: 'url', placeholder: 'https://hooks.zapier.com/…', cls: 'span2' })}${field('Send reminders automatically', 'autoSendWebhook', s.autoSendWebhook, { type: 'checkbox' })}<div><button type="button" class="btn sm" id="test">Send a test</button></div></div>${inArtifact ? '</div>' : ''}
     </section>
     <section class="card"><h3>Staff & security</h3><div class="form-grid three">
       ${field('Staff names (comma separated)', 'staff', s.staff, { placeholder: 'Mohammed, Sara, Ali', cls: 'span2' })}${field('Auto-lock after minutes idle', 'lockMinutes', s.lockMinutes, { type: 'number' })}
@@ -285,14 +291,17 @@ export function viewSettings(el) {
       <p class="muted small">With staff names set, each person picks their name when opening the app; payments, reversals and changes are recorded under that name in the audit log. The PIN keeps casual eyes out on a shared computer — it is not bank-grade security, because the data itself lives in this browser.</p></section>
     <div class="row-gap"><button class="btn primary">Save settings</button></div>
   </form>
-  <section class="card mt"><h3>Cloud sync</h3>
-    ${cloudEnabled() ? `<p>Signed in as <b>${esc(cloudEmail() || '—')}</b> · status: ${esc(cloudStatus())}</p>
+  <section class="card mt"><h3>${inArtifact ? 'Saved data' : 'Cloud sync'}</h3>
+    ${inArtifact ? `<p>Your accounts, customers, vehicles, payments, settings and uploaded files are saved in this artifact (status: ${esc(dbStatus())}). They show up wherever you open it while signed in to Claude.</p>
+      <p class="muted small">Only you and people you share it with as <b>Editor</b> can see or change the data. Viewers and commenters see nothing.</p>
+      <div class="row-gap" id="installrow" hidden><button class="btn" id="install">Install as PC app</button><span class="muted small" id="installnote"></span></div>`
+    : cloudEnabled() ? `<p>Signed in as <b>${esc(cloudEmail() || '—')}</b> · status: ${esc(cloudStatus())}</p>
       <p class="muted small">Accounts, customers, vehicles, payments and settings are saved to your Firebase database and shared with every signed-in staff login. Uploaded document files stay on the computer they were added on.</p>
       <div class="row-gap"><button class="btn" id="signout">Sign out</button></div>`
     : `<p class="muted small">Not set up — data is saved only in this browser. Add your Firebase project settings to <code>js/firebase-config.js</code> to share the same data across computers, phones and staff.</p>`}
   </section>
   <section class="card mt"><h3>Data</h3>
-    <p class="muted">${cloudEnabled() ? 'Export a backup now and then as an extra copy. Importing a backup replaces the shared data for everyone.' : 'Everything is stored in this browser on this computer. Export a backup regularly, and import it on another device to move your data.'}</p>
+    <p class="muted">${syncOn() ? 'Export a backup now and then as an extra copy. Importing a backup replaces the shared data for everyone.' : 'Everything is stored in this browser on this computer. Export a backup regularly, and import it on another device to move your data.'}</p>
     <div class="row-gap"><button class="btn" id="exp">Export backup</button><label class="btn">Import backup<input type="file" id="imp" accept="application/json" hidden></label><button class="btn" id="demo">Load sample data</button><button class="btn" id="undemo">Remove sample data</button><button class="btn danger" id="reset">Erase all data</button></div>
   </section>`;
   $('#sf', el).onsubmit = async (e) => {
@@ -320,7 +329,7 @@ export function viewSettings(el) {
   };
   $('#exp', el).onclick = async () => {
     const docs = await allDocs();
-    const enc = await Promise.all(docs.map(d => new Promise(res => { const r = new FileReader(); r.onload = () => res({ ...d, blob: undefined, dataUrl: r.result }); r.readAsDataURL(d.blob); })));
+    const enc = await Promise.all(docs.filter(d => d.blob).map(d => new Promise(res => { const r = new FileReader(); r.onload = () => res({ ...d, blob: undefined, dataUrl: r.result }); r.readAsDataURL(d.blob); })));
     downloadFile(`in-house-finance-backup-${todayISO()}.json`, JSON.stringify({ app: 'in-house-finance', version: 1, exportedAt: new Date().toISOString(), data: db(), docs: enc }), 'application/json');
   };
   $('#imp', el).onchange = async (e) => {
@@ -328,7 +337,7 @@ export function viewSettings(el) {
     try {
       const json = JSON.parse(await file.text());
       if (!json.data) throw new Error('Not a backup file');
-      if (!confirm('Replace all current data with this backup?')) return;
+      if (!await ask('Replace all current data with this backup?', { ok: 'Replace', danger: true })) return;
       replaceAll(json.data);
       for (const d of json.docs || []) { const blob = await (await fetch(d.dataUrl)).blob(); await putDoc({ ...d, dataUrl: undefined, blob }); }
       toast('Backup restored'); go('dashboard');
@@ -336,8 +345,18 @@ export function viewSettings(el) {
   };
   $('#demo', el).onclick = async () => { const m = await import('./demo.js'); m.loadDemo(); toast('Sample data added'); go('dashboard'); };
   $('#signout', el)?.addEventListener('click', async () => { await signOut(); });
-  $('#undemo', el).onclick = async () => { if (!confirm('Remove the sample customers, vehicles and accounts? Your own records stay.')) return; const m = await import('./demo.js'); m.removeDemo(); toast('Sample data removed'); go('dashboard'); };
-  $('#reset', el).onclick = () => { if (confirm(cloudEnabled() ? 'Erase ALL customers, accounts and payments FOR EVERYONE (cloud sync is on)? Export a backup first.' : 'Erase ALL customers, accounts and payments in this browser? Export a backup first.') && prompt('Type ERASE to confirm') === 'ERASE') { resetAll(); toast('All data erased'); go('dashboard'); } };
+  if (inArtifact) cap('desktop').then(async dk => {
+    const st = await dk?.install?.state?.().catch(() => null);
+    if (!st || st === 'unavailable') return;
+    const row = $('#installrow', el); if (!row) return;
+    row.hidden = false;
+    const btn = $('#install', el);
+    const set = (state) => { btn.textContent = state === 'installed' ? 'Open the PC app' : 'Install as PC app'; $('#installnote', el).textContent = state === 'installed' ? 'Installed on this computer.' : 'Opens in its own window, prints directly.'; };
+    set(st);
+    btn.onclick = async () => { const s2 = await (st === 'installed' && dk.install.open ? dk.install.open() : dk.install.request()).catch(() => null); if (s2) set(s2 === 'opened' ? 'installed' : s2); };
+  });
+  $('#undemo', el).onclick = async () => { if (!await ask('Remove the sample customers, vehicles and accounts? Your own records stay.', { ok: 'Remove sample data' })) return; const m = await import('./demo.js'); m.removeDemo(); toast('Sample data removed'); go('dashboard'); };
+  $('#reset', el).onclick = async () => { if (await ask(syncOn() ? 'Erase ALL customers, accounts and payments FOR EVERYONE using this app? Export a backup first.' : 'Erase ALL customers, accounts and payments in this browser? Export a backup first.', { ok: 'Erase everything', danger: true, typeToConfirm: 'ERASE' })) { resetAll(); toast('All data erased'); go('dashboard'); } };
 }
 
 // ---------------- Repos & charge-offs ----------------

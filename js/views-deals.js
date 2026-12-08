@@ -1,9 +1,11 @@
 import { db, save, upsert, getCustomer, getVehicle, uid, putDoc, nextNumber } from './store.js';
-import { deskDeal, todayISO, addDays, fmtMoney as money, fmtDate, FREQUENCIES, termForPayment, r2, amortize, dueDate } from './finance.js';
-import { esc, $, $$, field, formData, toast, modal, closeModal } from './ui.js';
+import { deskDeal, todayISO, addDays, fmtMoney as money, fmtDate, FREQUENCIES, termForPayment, r2, amortize, dueDate, paymentAmount } from './finance.js';
+import { esc, $, $$, field, formData, toast, modal, closeModal, ask } from './ui.js';
 import { go, render, pageHead, empty, custName, acct, kpi, printTIL } from './app.js';
+import { badge } from './ui.js';
 import { vehicleName } from './reminders.js';
-import { pdfText, extractContract, ocrFile } from './contract-import.js';
+import { pdfText, extractContract, ocrFile, readContractWithClaude } from './contract-import.js';
+import { inArtifact, cap } from './platform.js';
 import { autofillToggle, wireVin, wireAddress } from './autofill.js';
 
 export const METHOD_OPTIONS = [['simple', 'Simple interest (daily)'], ['fixed', 'Fixed payment (precomputed)']];
@@ -52,7 +54,7 @@ function vehicleFields(v = {}) {
 export function viewDealDesk(el, _id, params) {
   const { settings, customers, vehicles } = db();
   let draft = {};
-  try { draft = JSON.parse(sessionStorage.getItem('ihf.draft') || '{}'); sessionStorage.removeItem('ihf.draft'); } catch { draft = {}; }
+  try { draft = window.__ihfDraft || JSON.parse(sessionStorage.getItem('ihf.draft') || '{}'); window.__ihfDraft = null; sessionStorage.removeItem('ihf.draft'); } catch { draft = window.__ihfDraft || {}; window.__ihfDraft = null; }
   const custId = params.customer || draft.customerId || '';
   const vehId = params.vehicle || draft.vehicleId || '';
   const avail = vehicles.filter(v => v.status === 'available' || v.status === 'repo' || v.status === 'hold' || v.id === vehId);
@@ -199,7 +201,8 @@ export function viewDealDesk(el, _id, params) {
       </dl>
       <div class="score score-${score.grade}"><div><span>Deal score</span><b>${score.points}/100 · ${score.grade}</b></div><small>${esc(score.notes.join(' · '))}</small></div>
       ${pti != null && pti > settings.maxPti ? `<div class="alert warn">Payment is ${pti.toFixed(0)}% of income — above your ${settings.maxPti}% limit. Consider more down or a longer term.</div>` : ''}
-      ${r.amountFinanced <= 0 ? '<div class="alert bad">Nothing to finance — check price and down payment.</div>' : ''}`;
+      ${r.amountFinanced <= 0 ? '<div class="alert bad">Nothing to finance — check price and down payment.</div>' : ''}
+      ${dv.contractAmountFinanced && Math.abs(dv.contractAmountFinanced - r.amountFinanced) > 1 ? `<div class="alert warn">The contract shows ${money(dv.contractAmountFinanced)} financed; this desk adds up to ${money(r.amountFinanced)}. Adjust the fees, tax or down payment until they match.</div>` : dv.contractAmountFinanced ? `<div class="alert info">Matches the contract: ${money(dv.contractAmountFinanced)} financed.</div>` : ''}`;
   }
   form.addEventListener('input', calc);
   form.addEventListener('change', (e) => {
@@ -243,83 +246,175 @@ export function viewDealDesk(el, _id, params) {
     save();
     toast(`Account #${deal.number} created`);
     go(`account/${deal.id}`);
-    setTimeout(() => { if (confirm('Print the Truth-in-Lending summary and payment schedule?')) printTIL(deal); }, 300);
+    setTimeout(async () => { if (await ask(`Account #${deal.number} created. Print the Truth-in-Lending summary and payment schedule?`, { ok: 'Print', cancel: 'Not now' })) printTIL(deal); }, 300);
   });
 }
 
 // ---------------- Contract import ----------------
+const num = (v) => (v === null || v === undefined || v === '' || isNaN(+v)) ? null : +v;
+// Flat fields from the website's pattern reader → the same shape Claude returns
+function normalizeRegex(d) {
+  return {
+    buyer: { firstName: d.firstName, lastName: d.lastName, phone: d.phone, email: d.email, address: d.address },
+    coBuyer: { name: d.coBuyer }, vehicle: { vin: d.vin, year: d.year, make: d.make, model: d.model },
+    contractDate: d.contractDate, firstDue: d.firstDue, frequency: d.frequency, term: d.term, payment: d.payment,
+    apr: d.apr, financeCharge: d.financeCharge, amountFinanced: d.amountFinanced, totalOfPayments: d.totalOfPayments,
+    cashPrice: d.cashPrice, docFee: d.docFee, salesTax: d.salesTax, cashDown: d.cashDown, notes: [],
+  };
+}
+// VIN check digit (position 9) — catches most misread characters
+export function vinCheck(vin) {
+  vin = String(vin || '').toUpperCase();
+  if (!/^[A-HJ-NPR-Z0-9]{17}$/.test(vin)) return false;
+  const map = { A: 1, B: 2, C: 3, D: 4, E: 5, F: 6, G: 7, H: 8, J: 1, K: 2, L: 3, M: 4, N: 5, P: 7, R: 9, S: 2, T: 3, U: 4, V: 5, W: 6, X: 7, Y: 8, Z: 9 };
+  const w = [8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2];
+  const sum = [...vin].reduce((a, ch, k) => a + (/\d/.test(ch) ? +ch : map[ch]) * w[k], 0);
+  const c = sum % 11;
+  return (c === 10 ? 'X' : String(c)) === vin[8];
+}
+function contractChecks(f, deferred) {
+  const out = [];
+  const close = (a, b, tol) => Math.abs(a - b) <= tol;
+  const v = (k) => num(f[k]) || 0;
+  if (f.vin) out.push(vinCheck(f.vin) ? ['ok', 'VIN check digit is valid'] : ['warn', f.vin.length === 17 ? 'VIN check digit does not match — a character may be misread (fine for some non-US vehicles)' : `VIN has ${f.vin.length} characters, should be 17`]);
+  if (num(f.cashPrice) && num(f.amountFinanced) !== null) {
+    const dd = deferred.reduce((a, x) => a + (+x.amount || 0), 0);
+    const exp = r2(v('cashPrice') + v('docFee') + v('salesTax') + v('titleFees') + v('serviceContract') + v('gap') + v('otherFees') - v('tradeAllowance') + v('tradePayoff') - v('cashDown') - dd);
+    out.push(close(exp, v('amountFinanced'), 1) ? ['ok', `Itemization adds up to the amount financed (${money(exp)})`] : ['warn', `Itemization adds up to ${money(exp)} but the contract says ${money(v('amountFinanced'))} financed — check the fees and down payment`]);
+  }
+  if (num(f.amountFinanced) && num(f.apr) !== null && num(f.term) && num(f.payment)) {
+    const calc = paymentAmount(v('amountFinanced'), v('apr'), v('term'), f.frequency);
+    out.push(close(calc, v('payment'), 1.5) ? ['ok', `Payment matches the APR and term (${money(calc)})`] : ['warn', `At ${v('apr')}% for ${v('term')} payments the payment would be ${money(calc)}, not ${money(v('payment'))} — check APR, term, frequency and payment`]);
+  }
+  if (num(f.totalOfPayments) && num(f.payment) && num(f.term)) {
+    const tot = r2(v('payment') * (v('term') - 1) + (num(f.finalPayment) || v('payment')));
+    out.push(close(tot, v('totalOfPayments'), 2 + v('term') * 0.01) ? ['ok', 'Total of payments matches the schedule'] : ['warn', `Payments add up to ${money(tot)}, contract says ${money(v('totalOfPayments'))}`]);
+  }
+  if (num(f.totalOfPayments) && num(f.amountFinanced) && num(f.financeCharge)) {
+    out.push(close(v('totalOfPayments') - v('amountFinanced'), v('financeCharge'), 1) ? ['ok', 'Finance charge = total of payments − amount financed'] : ['warn', 'Finance charge does not equal total of payments minus amount financed']);
+  }
+  if (f.firstDue && f.contractDate && f.firstDue <= f.contractDate) out.push(['warn', 'First payment date is on or before the contract date']);
+  return out;
+}
+
 export function viewImport(el) {
+  let claudeOn = false;
   el.innerHTML = `
-    ${pageHead('Upload a contract', 'Drop a signed retail installment contract (PDF). The customer file and account are filled in from it for you to review.')}
+    ${pageHead('Upload a contract', inArtifact ? 'Claude reads the signed contract and fills in the customer, vehicle and loan for you to check.' : 'Drop a signed retail installment contract (PDF). The customer file and account are filled in from it for you to review.')}
     <div class="dropzone big" id="dz">
-      <p><strong>Drop the contract PDF here</strong></p>
-      <p>or <label class="btn">Choose file<input type="file" id="file" accept="application/pdf,image/*" hidden></label></p>
-      <p class="muted small">Works with e-contract PDFs, scanned PDFs and phone photos of a contract (scans are read with OCR — double-check the numbers).</p>
+      <p><strong>Drop the contract here</strong> — PDF, scan or phone photo</p>
+      <p><label class="btn primary">Choose file<input type="file" id="file" accept="application/pdf,image/jpeg,image/png,image/webp" hidden></label></p>
+      <p class="muted small" id="howread">${inArtifact ? 'Claude looks at every page — printed text, checked boxes and handwriting — then the app double-checks the math.' : 'Works with e-contract PDFs, scanned PDFs and phone photos (scans are read with OCR — double-check the numbers).'}</p>
     </div>
     <div id="result"></div>`;
+  if (inArtifact) cap('sample').then(sm => {
+    claudeOn = !!sm;
+    const h = $('#howread', el);
+    if (h && !sm) h.textContent = 'Claude is not available in this view, so only text PDFs can be read — check every number.';
+  });
+  let busy = false;
   const handle = async (file) => {
-    if (!file) return;
+    if (!file || busy) return;
+    busy = true;
     const res = $('#result', el);
-    res.innerHTML = '<div class="card"><p>Reading contract…</p></div>';
+    const status = (t) => { res.innerHTML = `<div class="card reading"><div class="spinner"></div><p>${esc(t)}</p></div>`; };
+    status('Saving the file…');
     const docId = uid('doc');
-    await putDoc({ id: docId, name: file.name, type: file.type, size: file.size, added: new Date().toISOString(), blob: file });
-    let data = {}, text = '';
-    if (file.type === 'application/pdf') {
-      try { text = await pdfText(await file.arrayBuffer()); }
-      catch (e) { console.warn(e); }
+    try { await putDoc({ id: docId, name: file.name, type: file.type, size: file.size, added: new Date().toISOString(), blob: file }); }
+    catch (e) { console.warn(e); toast('The file could not be stored — it will not be attached'); }
+    let data = null, text = '', source = '', err = '';
+    if (inArtifact && (claudeOn || await cap('sample'))) {
+      try { ({ data, text } = await readContractWithClaude(file, status)); source = 'claude'; }
+      catch (e) { err = e.message; console.warn(e); }
     }
-    // Scanned PDF or a photo of the contract: read it with OCR
-    if (text.replace(/\s/g, '').length < 80 && (file.type === 'application/pdf' || file.type.startsWith('image/'))) {
-      try {
-        res.innerHTML = '<div class="card"><p>This looks like a scan — reading the text with OCR… <b id="ocrp">0%</b></p><p class="muted small">This can take 20–60 seconds.</p></div>';
-        text = await ocrFile(file, (pct) => { const e = $('#ocrp', res); if (e) e.textContent = pct + '%'; });
-      } catch (e) { console.warn(e); toast('Could not read the scan — fill in manually'); }
+    if (!data) {
+      status('Reading the text…');
+      if (file.type === 'application/pdf') { try { text = await pdfText(await file.arrayBuffer()); } catch (e) { console.warn(e); } }
+      if (!inArtifact && text.replace(/\s/g, '').length < 80 && (file.type === 'application/pdf' || file.type.startsWith('image/'))) {
+        try { status('This looks like a scan — reading it with OCR (20–60 s)…'); text = await ocrFile(file); } catch (e) { console.warn(e); }
+      }
+      data = normalizeRegex(text ? extractContract(text) : {});
+      source = 'pattern';
     }
-    if (text) data = extractContract(text);
-    const found = Object.keys(data).length;
-    // Match an existing customer / vehicle
-    const existingC = db().customers.find(c => data.lastName && c.lastName?.toLowerCase() === data.lastName.toLowerCase() && c.firstName?.toLowerCase() === data.firstName?.toLowerCase());
-    const existingV = db().vehicles.find(v => data.vin && v.vin === data.vin);
-    res.innerHTML = `<section class="card">
-      <h3>${found ? `Found ${found} fields in ${esc(file.name)}` : `No fields could be read from ${esc(file.name)}`}</h3>
-      <p class="muted">Check everything below against the contract, then continue to the deal desk to confirm the numbers.</p>
-      <form id="imp" class="form-grid">
-        <h4 class="span2">Buyer ${existingC ? '— matches existing customer' : ''}</h4>
-        ${field('First name', 'firstName', data.firstName)}${field('Last name', 'lastName', data.lastName)}
-        ${field('Phone', 'phone', data.phone)}${field('Email', 'email', data.email)}
-        ${field('Address', 'address', data.address, { cls: 'span2' })}${field('Co-buyer', 'coBuyer', data.coBuyer)}
-        <h4 class="span2">Vehicle ${existingV ? '— matches inventory' : ''}</h4><div class="span2">${autofillToggle()}</div>
-        ${field('VIN', 'vin', data.vin)}${field('Year', 'year', data.year)}${field('Make', 'make', data.make)}${field('Model', 'model', data.model)}
-        <h4 class="span2">Terms</h4>
-        ${field('Cash price', 'cashPrice', data.cashPrice, { type: 'number' })}${field('Cash down', 'cashDown', data.cashDown, { type: 'number' })}
-        ${field('Doc fee', 'docFee', data.docFee ?? db().settings.docFee, { type: 'number' })}${field('Amount financed (contract)', 'amountFinanced', data.amountFinanced, { type: 'number' })}
-        ${field('APR %', 'apr', data.apr, { type: 'number' })}${field('Number of payments', 'term', data.term, { type: 'number' })}
-        ${field('Payment amount', 'payment', data.payment, { type: 'number' })}${field('Frequency', 'frequency', data.frequency || 'monthly', { options: freqOptions })}
-        ${field('Contract date', 'contractDate', data.contractDate || todayISO(), { type: 'date' })}${field('First payment due', 'firstDue', data.firstDue, { type: 'date' })}
-      </form>
-      ${text ? `<details class="mt"><summary>Show text read from the PDF</summary><pre class="raw">${esc(text.slice(0, 6000))}</pre></details>` : ''}
-      <div class="row-gap mt"><button class="btn primary" id="go">Continue to deal desk</button></div>
-    </section>`;
-    wireVin($('#imp', res), { vin: 'vin', year: 'year', make: 'make', model: 'model' });
-    $('#go', res).onclick = () => {
-      const f = formData($('#imp', res));
-      const draft = {
-        docId,
-        customerId: existingC?.id, vehicleId: existingV?.id,
-        customer: { firstName: f.firstName, lastName: f.lastName, phone: f.phone, email: f.email, address: f.address, coBuyer: f.coBuyer },
-        vehicle: { vin: f.vin, year: f.year, make: f.make, model: f.model },
-        deal: { cashPrice: f.cashPrice, cashDown: f.cashDown, docFee: f.docFee, apr: f.apr, term: f.term, payment: f.payment, frequency: f.frequency, contractDate: f.contractDate, firstDue: f.firstDue },
-      };
-      sessionStorage.setItem('ihf.draft', JSON.stringify(draft));
-      if (f.amountFinanced) toast(`Contract shows ${money(f.amountFinanced)} financed — match it on the desk`);
-      go('new-deal');
-    };
+    busy = false;
+    renderReview(res, data, { file, docId, text, source, err });
   };
   $('#file', el).onchange = e => handle(e.target.files[0]);
   const dz = $('#dz', el);
   dz.ondragover = e => { e.preventDefault(); dz.classList.add('over'); };
   dz.ondragleave = () => dz.classList.remove('over');
   dz.ondrop = e => { e.preventDefault(); dz.classList.remove('over'); handle(e.dataTransfer.files[0]); };
+}
+
+function renderReview(res, data, { file, docId, text, source, err }) {
+  const b = data.buyer || {}, cb = data.coBuyer || {}, v = data.vehicle || {};
+  const deferred = (Array.isArray(data.deferredDown) ? data.deferredDown : []).filter(x => x && num(x.amount));
+  const existingC = db().customers.find(c => b.lastName && c.lastName?.toLowerCase() === String(b.lastName).toLowerCase() && c.firstName?.toLowerCase() === String(b.firstName || '').toLowerCase());
+  const vin = String(v.vin || '').toUpperCase().replace(/\s/g, '');
+  const existingV = db().vehicles.find(x => vin && x.vin === vin);
+  const notes = (Array.isArray(data.notes) ? data.notes : []).filter(Boolean);
+  const freq = ['weekly', 'biweekly', 'semimonthly', 'monthly'].includes(data.frequency) ? data.frequency : 'monthly';
+  const conf = data.confidence;
+  res.innerHTML = `<section class="card">
+    <div class="card-head"><h3>${source === 'claude' ? 'Claude read ' : 'Read '}${esc(file.name)}</h3>${source === 'claude' && conf ? badge(`Confidence: ${conf}`, conf === 'high' ? 'ok' : conf === 'medium' ? 'warn' : 'bad') : ''}</div>
+    ${err ? `<div class="alert warn">${esc(err)} Showing what could be read without Claude.</div>` : ''}
+    ${data.seller && db().settings.dealerName && !String(data.seller).toLowerCase().includes(String(db().settings.dealerName).toLowerCase().split(' ')[0]) ? `<div class="alert warn">Seller on the contract: ${esc(data.seller)}</div>` : ''}
+    ${notes.length ? `<div class="alert info"><b>Claude's notes</b><ul class="notes">${notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul></div>` : ''}
+    <div id="checks" class="checks"></div>
+    <form id="imp" class="form-grid three">
+      <h4>Buyer ${existingC ? badge('Existing customer', 'ok') : ''}</h4>
+      ${field('First name', 'firstName', b.firstName || '')}${field('Last name', 'lastName', b.lastName || '')}${field('Mobile phone', 'phone', b.phone || '')}
+      ${field('Email', 'email', b.email || '')}${field('Street address', 'address', b.address || '')}${field('City', 'city', b.city || '')}
+      ${field('State', 'state', b.state || 'TX')}${field('ZIP', 'zip', b.zip || '')}${field('Date of birth', 'dob', b.dob || '', { type: 'date' })}
+      ${field("Driver's license #", 'dl', b.dl || '')}${field('Co-buyer', 'coBuyer', cb.name || '')}${field('Co-buyer phone', 'coBuyerPhone', cb.phone || '')}
+      <h4>Vehicle ${existingV ? badge('In inventory', 'ok') : ''}</h4>
+      ${field('VIN', 'vin', vin, { attrs: 'maxlength="17" style="text-transform:uppercase"' })}${field('Year', 'year', v.year || '')}${field('Make', 'make', v.make || '')}
+      ${field('Model', 'model', v.model || '')}${field('Trim', 'trim', v.trim || '')}${field('Color', 'color', v.color || '')}
+      ${field('Mileage', 'mileage', num(v.mileage) ?? '', { type: 'number' })}
+      <h4>Truth in Lending</h4>
+      ${field('APR %', 'apr', num(data.apr) ?? '', { type: 'number' })}${field('Finance charge', 'financeCharge', num(data.financeCharge) ?? '', { type: 'number' })}${field('Amount financed', 'amountFinanced', num(data.amountFinanced) ?? '', { type: 'number' })}
+      ${field('Total of payments', 'totalOfPayments', num(data.totalOfPayments) ?? '', { type: 'number' })}${field('Total sale price', 'totalSalePrice', num(data.totalSalePrice) ?? '', { type: 'number' })}${field('Interest method', 'interestMethod', data.interestMethod === 'fixed' ? 'fixed' : 'simple', { options: METHOD_OPTIONS })}
+      <h4>Payment schedule</h4>
+      ${field('Payment', 'payment', num(data.payment) ?? '', { type: 'number' })}${field('Number of payments', 'term', num(data.term) ?? '', { type: 'number' })}${field('Frequency', 'frequency', freq, { options: freqOptions })}
+      ${field('Final payment (if different)', 'finalPayment', num(data.finalPayment) ?? '', { type: 'number' })}${field('Contract date', 'contractDate', data.contractDate || todayISO(), { type: 'date' })}${field('First payment due', 'firstDue', data.firstDue || '', { type: 'date' })}
+      <h4>Itemization</h4>
+      ${field('Cash price', 'cashPrice', num(data.cashPrice) ?? '', { type: 'number' })}${field('Doc fee', 'docFee', num(data.docFee) ?? '', { type: 'number' })}${field('Sales tax', 'salesTax', num(data.salesTax) ?? '', { type: 'number' })}
+      ${field('Title, license & registration', 'titleFees', num(data.titleFees) ?? '', { type: 'number' })}${field('Service contract', 'serviceContract', num(data.serviceContract) ?? '', { type: 'number' })}${field('GAP', 'gap', num(data.gap) ?? '', { type: 'number' })}
+      ${field('Other charges', 'otherFees', num(data.otherFees) ?? '', { type: 'number' })}${field('Trade allowance', 'tradeAllowance', num(data.tradeAllowance) ?? '', { type: 'number' })}${field('Trade payoff', 'tradePayoff', num(data.tradePayoff) ?? '', { type: 'number' })}
+      ${field('Cash down', 'cashDown', num(data.cashDown) ?? '', { type: 'number' })}
+      <div class="span-all muted small">${deferred.length ? 'Pickup (deferred down) payments: ' + deferred.map(x => `${money(x.amount)} due ${x.date ? fmtDate(x.date) : '—'}`).join(' · ') : ''}${data.lateCharge ? `${deferred.length ? '<br>' : ''}Late charge on the contract: ${esc(data.lateCharge)}` : ''}</div>
+    </form>
+    ${text ? `<details class="mt"><summary>Text found in the PDF</summary><pre class="raw">${esc(text.slice(0, 8000))}</pre></details>` : ''}
+    <div class="row-gap mt"><button class="btn primary" id="go">Continue to deal desk</button><span class="muted small">Nothing is saved until you click Create account on the desk.</span></div>
+  </section>`;
+  const form = $('#imp', res);
+  const drawChecks = () => {
+    const f = formData(form);
+    const list = contractChecks(f, deferred);
+    $('#checks', res).innerHTML = list.length ? `<ul>${list.map(([k, t]) => `<li class="chk-${k}">${k === 'ok' ? '✓' : '⚠'} ${esc(t)}</li>`).join('')}</ul>` : '';
+  };
+  form.addEventListener('input', drawChecks); drawChecks();
+  wireVin(form, { vin: 'vin', year: 'year', make: 'make', model: 'model', trim: 'trim' });
+  $('#go', res).onclick = () => {
+    const f = formData(form);
+    const taxable = (num(f.cashPrice) || 0) - (num(f.tradeAllowance) || 0);
+    const taxRate = num(f.salesTax) !== null && taxable > 0 ? Math.round(num(f.salesTax) / taxable * 100000) / 1000 : undefined;
+    const draft = {
+      docId, customerId: existingC?.id, vehicleId: existingV?.id,
+      customer: { firstName: f.firstName, lastName: f.lastName, phone: f.phone, email: f.email, address: f.address, city: f.city, state: f.state, zip: f.zip, dob: f.dob, dl: f.dl, coBuyer: f.coBuyer, coBuyerPhone: f.coBuyerPhone },
+      vehicle: { vin: (f.vin || '').toUpperCase(), year: f.year, make: f.make, model: f.model, trim: f.trim, color: f.color, mileage: f.mileage },
+      deal: {
+        cashPrice: f.cashPrice, docFee: f.docFee, titleFees: f.titleFees, serviceContract: f.serviceContract, gap: f.gap, otherFees: f.otherFees,
+        tradeAllowance: f.tradeAllowance, tradePayoff: f.tradePayoff, cashDown: f.cashDown, taxRate,
+        apr: f.apr, term: f.term, payment: f.payment, frequency: f.frequency, contractDate: f.contractDate, firstDue: f.firstDue,
+        interestMethod: f.interestMethod, deferred: deferred.map(x => ({ date: x.date || addDays(todayISO(), 14), amount: +x.amount })),
+        contractAmountFinanced: num(f.amountFinanced),
+      },
+    };
+    try { sessionStorage.setItem('ihf.draft', JSON.stringify(draft)); } catch { /* ignore */ }
+    window.__ihfDraft = draft;
+    go('new-deal');
+  };
 }
 
 // ---------------- Customers ----------------
@@ -354,7 +449,7 @@ export function viewCustomer(el, id) {
     const rec = upsert('customers', { ...(isNew ? {} : { id: c.id }), ...pick(f, '', CUST_KEYS), notes: f.notes, references: readRefs(f) });
     toast('Saved'); if (isNew) go('customer/' + rec.id); else render();
   };
-  $('#del', el)?.addEventListener('click', () => { if (confirm('Delete this customer?')) { db().customers = db().customers.filter(x => x.id !== c.id); save(); go('customers'); } });
+  $('#del', el)?.addEventListener('click', async () => { if (await ask('Delete this customer?', { ok: 'Delete', danger: true })) { db().customers = db().customers.filter(x => x.id !== c.id); save(); go('customers'); } });
 }
 
 // ---------------- Inventory ----------------
@@ -397,7 +492,7 @@ export function viewVehicle(el, id) {
     const rec = upsert('vehicles', { ...(isNew ? {} : { id: v.id }), ...f });
     toast('Saved'); if (isNew) go('vehicle/' + rec.id); else render();
   };
-  $('#del', el)?.addEventListener('click', () => { if (confirm('Delete this vehicle?')) { db().vehicles = db().vehicles.filter(x => x.id !== v.id); save(); go('inventory'); } });
+  $('#del', el)?.addEventListener('click', async () => { if (await ask('Delete this vehicle?', { ok: 'Delete', danger: true })) { db().vehicles = db().vehicles.filter(x => x.id !== v.id); save(); go('inventory'); } });
 }
 
 // Simple in-house approval scorecard (stability, ability to pay, skin in the game)

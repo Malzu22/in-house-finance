@@ -4,7 +4,7 @@
 // keeps the app working without internet and syncs when the connection is back.
 import { firebaseConfig } from './firebase-config.js';
 import { db, saveLocal, setPushHook, setCloudUser, uid } from './store.js';
-import { esc } from './ui.js';
+import { esc, ask } from './ui.js';
 
 const SDK = 'https://www.gstatic.com/firebasejs/10.12.2';
 const DEALER = 'main';
@@ -92,13 +92,13 @@ function startSync() {
   const candidates = {};
   const { f } = fb;
   return new Promise((resolve, reject) => {
-    const firstDone = () => {
+    const firstDone = async () => {
       if (pending.size) return;
       // Records that exist only in this browser (e.g. entered before cloud sync was set up)
       const n = (k) => (candidates[k] || []).length;
       const main = n('customers') + n('vehicles') + n('deals');
       if (main) {
-        const ok = confirm(`This browser has ${n('deals')} account(s), ${n('customers')} customer(s) and ${n('vehicles')} vehicle(s) that are not in the cloud yet.\n\nOK = upload them so everyone can see them.\nCancel = leave them out (they stay in this browser's last backup only).`);
+        const ok = await ask(`This browser has ${n('deals')} account(s), ${n('customers')} customer(s) and ${n('vehicles')} vehicle(s) that are not in the cloud yet.\n\nUpload them so everyone can see them?`, { ok: 'Upload', cancel: 'Leave them out' });
         if (!ok) {
           try { localStorage.setItem('ihf.data.before-cloud', JSON.stringify(db())); } catch { /* ignore */ }
           ['customers', 'vehicles', 'deals'].forEach(k => { candidates[k] = []; });

@@ -47,7 +47,7 @@ export const DEFAULT_SETTINGS = {
 
 const empty = () => ({
   settings: structuredClone(DEFAULT_SETTINGS),
-  customers: [], vehicles: [], deals: [], reminderLog: [], audit: [], counters: { deal: 1000, receipt: 5000 },
+  customers: [], vehicles: [], deals: [], documents: [], reminderLog: [], audit: [], counters: { deal: 1000, receipt: 5000 },
 });
 
 let state = load();
@@ -95,10 +95,12 @@ export const db = () => state;
 
 // ---- Who is using the app (picked on the lock screen) & audit trail ----
 let cloudUser = '';
+let viewerId = '';
+export const setViewerId = (id) => { viewerId = id || ''; };
 export const setCloudUser = (email) => { cloudUser = email || ''; };
 export const currentUser = () => { try { return sessionStorage.getItem('ihf.user') || cloudUser; } catch { return cloudUser; } };
 export function audit(action, detail = '', dealId = null) {
-  (state.audit = state.audit || []).push({ id: uid('au'), at: new Date().toISOString(), user: currentUser(), action, detail, dealId });
+  (state.audit = state.audit || []).push({ id: uid('au'), at: new Date().toISOString(), user: currentUser(), by: viewerId || undefined, action, detail, dealId });
   if (state.audit.length > 5000) state.audit = state.audit.slice(-5000);
 }
 export async function hashPin(pin) {
@@ -137,7 +139,47 @@ export function nextNumber(kind) {
   return state.counters[kind];
 }
 
-// ---- Documents (IndexedDB) ----
+// ---- Documents ----
+// In the artifact: files go to the artifact's asset storage and their details to state.documents
+// (synced with everything else). On the website: files stay in this browser's IndexedDB.
+import { inArtifact, cap } from './platform.js';
+async function assetsNS() { return inArtifact ? cap('assets') : null; }
+export async function putDoc(doc) {
+  const as = await assetsNS();
+  if (!as) return putDocLocal(doc);
+  const a = await as.upload(doc.blob);
+  const meta = { id: doc.id, assetId: a.id, url: a.url, name: doc.name, type: doc.type || a.contentType, size: doc.size || a.sizeBytes, added: doc.added || new Date().toISOString(), dealId: doc.dealId || null };
+  state.documents = (state.documents || []).filter(x => x.id !== doc.id).concat(meta);
+  save();
+  return doc.id;
+}
+export async function getDoc(id) {
+  const meta = (state.documents || []).find(x => x.id === id);
+  if (meta) return { ...meta };
+  return getDocLocal(id);
+}
+export async function docBlob(doc) {
+  if (doc.blob) return doc.blob;
+  const r = await fetch(doc.url || '/_blob/' + doc.assetId);
+  if (!r.ok) throw new Error('File not available');
+  return r.blob();
+}
+export async function deleteDoc(id) {
+  const meta = (state.documents || []).find(x => x.id === id);
+  if (meta) {
+    const as = await assetsNS();
+    if (as && meta.assetId) await as.delete(meta.assetId).catch(() => {});
+    state.documents = state.documents.filter(x => x.id !== id);
+    save();
+    return;
+  }
+  return deleteDocLocal(id);
+}
+export async function allDocs() {
+  const local = await allDocsLocal().catch(() => []);
+  return [...local, ...(state.documents || [])];
+}
+// Browser-only storage (IndexedDB)
 const DB_NAME = 'ihf-docs';
 function idb() {
   return new Promise((res, rej) => {
@@ -147,7 +189,7 @@ function idb() {
     req.onerror = () => rej(req.error);
   });
 }
-export async function putDoc(doc) {
+async function putDocLocal(doc) {
   const d = await idb();
   return new Promise((res, rej) => {
     const tx = d.transaction('docs', 'readwrite');
@@ -156,7 +198,7 @@ export async function putDoc(doc) {
     tx.onerror = () => rej(tx.error);
   });
 }
-export async function getDoc(id) {
+async function getDocLocal(id) {
   const d = await idb();
   return new Promise((res, rej) => {
     const r = d.transaction('docs').objectStore('docs').get(id);
@@ -164,7 +206,7 @@ export async function getDoc(id) {
     r.onerror = () => rej(r.error);
   });
 }
-export async function allDocs() {
+async function allDocsLocal() {
   const d = await idb();
   return new Promise((res, rej) => {
     const r = d.transaction('docs').objectStore('docs').getAll();
@@ -172,7 +214,7 @@ export async function allDocs() {
     r.onerror = () => rej(r.error);
   });
 }
-export async function deleteDoc(id) {
+async function deleteDocLocal(id) {
   const d = await idb();
   return new Promise((res) => {
     const tx = d.transaction('docs', 'readwrite');
